@@ -1,10 +1,20 @@
 # Context & Cache Guard
 
+**中文文档** | [English](./README.en.md)
+
+[![CI](https://github.com/54548787616/context-cache-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/54548787616/context-cache-guard/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/54548787616/context-cache-guard)](https://github.com/54548787616/context-cache-guard/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A524-339933.svg)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen.svg)
 
 面向 Antigravity 长会话的上下文降噪与 Prompt Cache 利用率优化插件。核心策略为 **90% 结构化 `/handoff` 换新窗 + 10% 热缓存手动 `/compact` + 主会话降噪与跨模型三级子代理路由 + 零缓存破坏无状态监控**。
+
+## 效果预览
+
+![对话栏 Handoff 按钮](assets/handoff-button.png)
+
+<img src="assets/handoff-popover.png" alt="确认交接毛玻璃弹窗" width="320" />
 
 ## 安装与启用
 
@@ -25,7 +35,7 @@
 | `rules/AGENTS.md` | 主会话降噪、冷热压缩纪律与按需子代理路由（仅覆盖代码/文档调研类子代理：机械检索 `Gemini Helium (Low)`、常规调研 `Gemini Helium (High)`、疑难深度分析 `Gemini Neon (High)` 且点名主模型/Carbon 时 `inherit`；`browser` 保持默认、`image-generator` 豁免；最大深度 = 1；单轮并发 ≤ 3 / 单轮累计 ≤ 4 + 同域强制 `send_message` 复用） |
 | `hooks.json` | 挂载 `PreInvocation` 与 `PostInvocation` 监控 Hook |
 | `mcp_config.json` | 注册零工具 MCP Stdio 保活入口（`tools/list: []`，0 Token 开销），随插件启停自动挂载/卸载对话栏 `Handoff` 按钮 |
-| `scripts/handoff-ui-mcp.mjs` | 零依赖 Node.js 24 ESM 轻量 MCP 保活与 CDP 注入器（自动识别 `DevToolsActivePort` 并校验 `/json/version` 身份，排除一次性 `agy -p` CLI） |
+| `scripts/handoff-ui-mcp.mjs` | 零依赖 Node.js 24 ESM 轻量 MCP 保活与 CDP 注入器（自动识别 `DevToolsActivePort` 并校验 `/json/version` 身份，排除一次性 `agy -p` CLI，支持基于 `mtime` + SHA-256 的前端脚本热加载） |
 | `scripts/handoff-ui-client.js` | 注入宿主对话栏的前端脚本（Open Shadow DOM 样式隔离）：停靠在 `5h` 额度条左侧，点击于点击处弹出顶层 Portal 确认框，确认后经 `sendUserCascadeMessage` 触发当前会话原生 `/handoff`（不破坏草稿，兜底空输入框提交） |
 | `scripts/lib/transcript.mjs` | 公共零依赖轨迹读取与解析模块（支持 `256 KB → 1 MB` 按需扩扫、双层转义参数解包、主模型与水位基线识别） |
 | `scripts/context-monitor.mjs` | Node.js 24 原生 ESM 无状态监控与状态查询脚本（`PreInvocation` 在 `invocationNum > 0` 零 I/O 快路径短路；`PostInvocation` 自动扩扫防大步截断假边沿重触发；支持 `--status` 只读查看当前会话水位、命中率与阈值余量） |
@@ -38,7 +48,7 @@
 - **主题自适应**：按钮、毛玻璃确认框与状态 Toast 会直接继承 `:root` 上的 `--ag-prism-*` 主题变量（安装 `obsidian-prism` 时无缝融入冰晶主题），未安装时自动回退为内置浅色/深色配色。
 - **点击确认**：点击 `Handoff` 后在点击位置上方（顶部空间不足时自动翻转至下方，且完整避让按钮本体）弹出顶层 `document.body` Portal 确认框（含 `取消` / `确认交接`；若会话正在运行会提示“将在本轮结束后执行”）。按 `Escape` 或点击外部即可关闭。
 - **执行链路**：确认后优先通过 React Fiber 的 `sendUserCascadeMessage` 发送当前会话原生 `handoff` 斜杠命令（保留当前模型且不改动输入框草稿）；若不可用则回退为向空输入框填入 `/handoff` 并提交（有草稿时仅提示警告不覆盖）。
-- **无侵入与零开销**：通过 `mcp_config.json` 注册空工具列表（`tools/list: []`）保活，不修改 `app.asar`、不写入临时或缓存文件；禁用插件或退出应用时自动卸载按钮。
+- **无侵入、热加载与零开销**：通过 `mcp_config.json` 注册空工具列表（`tools/list: []`）保活，不修改 `app.asar`、不写入临时或缓存文件；修改 `scripts/handoff-ui-client.js` 后，MCP 守护进程会通过 `mtime` / `size` 变化检测与 SHA-256 `rev` 自动在下一轮轮询（3s）热更新前端脚本，无需重启宿主；禁用插件或退出应用时自动卸载按钮。
 
 ## 监控逻辑与零缓存破坏设计
 
@@ -68,6 +78,14 @@
 - `DROP_MIN_CTX`（默认 `120_000`）：盘中击穿播报最小水位
 - `DROP_HIT_RATE`（默认 `0.30`）：命中率击穿判定阈值
 - `BUCKET_JUMP_DELTA`（默认 `50_000`）：跨桶冷重建 vs 副本漂移的增量分界线
+
+## 开发与测试
+
+```bash
+node --test
+```
+
+包含零依赖单元测试：轨迹扩扫（256 KB → 1 MB）、`PreInvocation` 快路径与冷 `/compact` 拦截、`PostInvocation` 240K/320K 边沿与盘中击穿判别、`handoff-ui-mcp.mjs` `mtime` 热加载与空工具 MCP 协议校验。
 
 ## 开源协议
 

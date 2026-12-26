@@ -24,10 +24,13 @@
   const OWNER = typeof G.__ccgHandoffInjectOwner === 'string' && G.__ccgHandoffInjectOwner
     ? G.__ccgHandoffInjectOwner
     : 'standalone';
+  const REV = typeof G.__ccgHandoffInjectRev === 'string' && G.__ccgHandoffInjectRev
+    ? G.__ccgHandoffInjectRev
+    : '';
 
-  // If same version and already owned by a live controller, just sync position.
+  // If same version, revision, and owner are already live, just sync position.
   const prev = G[GLOBAL_KEY];
-  if (prev && prev.version === VERSION && prev.owner === OWNER) {
+  if (prev && prev.version === VERSION && prev.owner === OWNER && (prev.rev || '') === REV) {
     try { prev.sync?.(); } catch {}
     return;
   }
@@ -1034,6 +1037,7 @@
   G[GLOBAL_KEY] = {
     version: VERSION,
     owner: OWNER,
+    rev: REV,
     sync: syncMount,
     dispose,
     openPopoverAt,
@@ -1058,6 +1062,7 @@
     getStatus: () => ({
       version: VERSION,
       owner: OWNER,
+      rev: REV,
       mounted: host.isConnected,
       popoverOpen,
       theme: host.getAttribute('data-theme'),

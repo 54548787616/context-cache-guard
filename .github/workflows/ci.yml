@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Syntax check scripts
+        run: |
+          node --check scripts/lib/transcript.mjs
+          node --check scripts/context-monitor.mjs
+          node --check scripts/create-handoff.mjs
+          node --check scripts/handoff-ui-mcp.mjs
+          node --check scripts/handoff-ui-client.js
+
+      - name: Validate JSON manifests
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            for (const f of ['plugin.json', 'hooks.json', 'mcp_config.json']) {
+              JSON.parse(fs.readFileSync(f, 'utf8'));
+              console.log('JSON OK:', f);
+            }
+          "
+
+      - name: Run unit tests
+        run: node --test

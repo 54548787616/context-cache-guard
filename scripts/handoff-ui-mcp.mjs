@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -35,12 +35,33 @@ function readServerVersion() {
     const manifest = JSON.parse(fs.readFileSync(PLUGIN_JSON_PATH, 'utf8'));
     if (typeof manifest?.version === 'string' && manifest.version.trim()) return manifest.version.trim();
   } catch {}
-  return '1.2.0';
+  return '1.2.1';
 }
 
-function getClientScriptSource() {
-  const raw = fs.readFileSync(CLIENT_SCRIPT_PATH, 'utf8');
-  return `window.__ccgHandoffInjectOwner=${JSON.stringify(OWNER_TOKEN)};\n${raw}`;
+function createClientLoader(filePath = CLIENT_SCRIPT_PATH, ownerToken = OWNER_TOKEN) {
+  let lastMtimeMs = -1;
+  let lastSize = -1;
+  let cachedBundle = null;
+
+  return function loadClientBundle() {
+    try {
+      const stat = fs.statSync(filePath);
+      if (cachedBundle && stat.mtimeMs === lastMtimeMs && stat.size === lastSize) {
+        return cachedBundle;
+      }
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const rev = crypto.createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 12);
+      const source =
+        `window.__ccgHandoffInjectOwner=${JSON.stringify(ownerToken)};\n` +
+        `window.__ccgHandoffInjectRev=${JSON.stringify(rev)};\n${raw}`;
+      lastMtimeMs = stat.mtimeMs;
+      lastSize = stat.size;
+      cachedBundle = { source, rev, mtimeMs: stat.mtimeMs, size: stat.size };
+      return cachedBundle;
+    } catch {
+      return cachedBundle;
+    }
+  };
 }
 
 function resolveDevToolsPortFiles() {
@@ -223,20 +244,21 @@ async function discoverEligibleTargets() {
   return targets;
 }
 
-async function runSyncPass(ownedTargets, clientSource) {
+async function runSyncPass(ownedTargets, clientBundle) {
+  if (!clientBundle?.source) return;
   const targets = await discoverEligibleTargets();
   for (const t of targets) {
     const wsUrl = t.webSocketDebuggerUrl;
     try {
       const probe = await cdpEval(
         wsUrl,
-        '(() => { const api = window.__ccgHandoffUi; const h = document.getElementById("ccg-handoff-host"); return { v: api?.version || "", o: api?.owner || "", m: Boolean(h?.isConnected) }; })()'
+        '(() => { const api = window.__ccgHandoffUi; const h = document.getElementById("ccg-handoff-host"); return { v: api?.version || "", o: api?.owner || "", r: api?.rev || "", m: Boolean(h?.isConnected) }; })()'
       );
-      if (probe && probe.v === CLIENT_VERSION && probe.m) {
+      if (probe && probe.v === CLIENT_VERSION && probe.r === clientBundle.rev && probe.m) {
         ownedTargets.add(wsUrl);
         continue;
       }
-      await cdpEval(wsUrl, clientSource);
+      await cdpEval(wsUrl, clientBundle.source);
       ownedTargets.add(wsUrl);
     } catch {}
   }
@@ -269,10 +291,13 @@ async function main() {
     return;
   }
 
+  const loadClientBundle = createClientLoader();
+
   if (mode === 'inject-once') {
     const owned = new Set();
-    await runSyncPass(owned, getClientScriptSource());
-    process.stdout.write(`${JSON.stringify({ ok: true, injected: owned.size, version: CLIENT_VERSION, owner: OWNER_TOKEN })}\n`);
+    const bundle = loadClientBundle();
+    await runSyncPass(owned, bundle);
+    process.stdout.write(`${JSON.stringify({ ok: Boolean(bundle), injected: owned.size, version: CLIENT_VERSION, rev: bundle?.rev || '', owner: OWNER_TOKEN })}\n`);
     return;
   }
 
@@ -347,12 +372,11 @@ async function main() {
   const oneShot = await isOneShotCliParent();
   if (oneShot) return;
 
-  const clientSource = getClientScriptSource();
   const tick = async () => {
     if (shuttingDown || syncing) return;
     syncing = true;
     try {
-      await runSyncPass(ownedTargets, clientSource);
+      await runSyncPass(ownedTargets, loadClientBundle());
     } finally {
       syncing = false;
     }
@@ -363,6 +387,11 @@ async function main() {
   pollTimer.unref?.();
 }
 
-main().catch(() => {
-  process.exit(1);
-});
+export { createClientLoader, handleMcpMessage, isEligiblePageTarget };
+
+const isEntrypoint = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isEntrypoint) {
+  main().catch(() => {
+    process.exit(1);
+  });
+}
