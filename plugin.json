@@ -1,0 +1,10 @@
+{
+  "name": "Context & Cache Guard",
+  "version": "1.2.0",
+  "description": "优化长会话上下文与 Prompt Cache 利用率：主会话降噪与跨模型子代理纪律、冷缓存 /compact 拦截、无状态水位与缓存击穿监控（支持 --status 查询）、对话栏一键 Handoff 按钮（点击弹出确认框触发 /handoff），以及结构化同项目换新窗技能。",
+  "suggestedPrompts": [
+    "/handoff 生成交接文档并在同项目开启新会话",
+    "检查当前会话上下文水位与缓存命中状态",
+    "查看 Context & Cache Guard 的阈值与使用说明"
+  ]
+}

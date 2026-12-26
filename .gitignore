@@ -1,0 +1,16 @@
+# OS generated files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs & temp files
+*.log
+*.tmp
+tmp/
+
+# Node / dependencies (project is zero-dependency)
+node_modules/
+
+# Secrets / local env
+.env
+.env.*

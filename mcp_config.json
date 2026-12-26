@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "handoff-ui": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/handoff-ui-mcp.mjs"
+      ]
+    }
+  }
+}
