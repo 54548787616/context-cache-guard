@@ -10,12 +10,6 @@
 
 面向 Antigravity 长会话的上下文降噪与 Prompt Cache 利用率优化插件。核心策略为 **90% 结构化 `/handoff` 换新窗 + 10% 热缓存手动 `/compact` + 主会话降噪与跨模型三级子代理路由 + 零缓存破坏无状态监控**。
 
-## 效果预览
-
-![对话栏 Handoff 按钮](assets/handoff-button.png)
-
-<img src="assets/handoff-popover.png" alt="确认交接毛玻璃弹窗" width="320" />
-
 ## 安装与启用
 
 1. 克隆到 Antigravity 插件目录：

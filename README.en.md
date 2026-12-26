@@ -12,12 +12,6 @@ A zero-dependency **Google Antigravity** plugin for long-session context noise r
 
 Core strategy: **90% structured `/handoff` relay to a clean session + 10% warm-cache manual `/compact` + noise-reduction & tiered subagent routing rules + zero-cache-busting stateless hooks.**
 
-## Preview
-
-![Composer Handoff button](assets/handoff-button.png)
-
-<img src="assets/handoff-popover.png" alt="Frosted confirmation popover" width="320" />
-
 ## Installation
 
 1. Clone into your Antigravity plugins directory:
