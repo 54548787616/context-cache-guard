@@ -21,7 +21,7 @@
   if (!G || !G.document) return;
 
   const doc = G.document;
-  const VERSION = '1.0.1';
+  const VERSION = '1.0.2';
   const HOST_ID = 'ccg-handoff-host';
   const PORTAL_ID = 'ccg-handoff-portal';
   const GLOBAL_KEY = '__ccgHandoffUi';
@@ -571,10 +571,10 @@
   function warmPassiveTap() {
     if (disposed) return;
     const cid = getActiveCascadeId();
-    if (!cid) return;
     safe(() => {
       const svcs = findHostServices(cid);
       if (svcs?.ls) ensureSendTap(svcs.ls);
+      findLiveHostConfig();
     });
   }
 
@@ -671,7 +671,10 @@
       for (const k in a) {
         if (!k.startsWith('__reactFiber') && !k.startsWith('__reactContainer')) continue;
         const f = safe(() => a[k]);
-        if (f && typeof f === 'object') starts.push(f);
+        if (f && typeof f === 'object') {
+          if (f.current && typeof f.current === 'object') starts.push(f.current);
+          starts.push(f);
+        }
       }
     }
     for (const s of starts) {
@@ -715,12 +718,14 @@
   const MAX_CAPTURED_CONFIGS = 32;
   const capturedConfigs = new Map();
   const patchedSendTargets = new Map();
+  let lastKnownHostConfig = null;
 
   function isCompleteCascadeConfig(cfg) {
     if (!cfg || typeof cfg !== 'object') return false;
     const planner = cfg.plannerConfig;
     if (!planner || typeof planner !== 'object') return false;
     if (cfg.checkpointConfig && typeof cfg.checkpointConfig === 'object') return true;
+    if (cfg.executorConfig && typeof cfg.executorConfig === 'object' && Object.keys(cfg.executorConfig).length > 0) return true;
     for (const k of Object.keys(planner)) {
       if (k === 'planModel') continue;
       const v = planner[k];
@@ -729,20 +734,117 @@
     return false;
   }
 
+  function isValidCustomAgentSpec(spec) {
+    if (!spec || typeof spec !== 'object') return false;
+    if (spec.config && typeof spec.config === 'object' && spec.config.case === 'builtinAgent') {
+      const agentType = spec.config.value?.agentType;
+      if (agentType && agentType.case === 'defaultAgent') {
+        const surface = Number(agentType.value?.surface ?? 0);
+        if (!Number.isFinite(surface) || surface <= 0) return false;
+      }
+    }
+    return Object.keys(spec).length > 0;
+  }
+
+  function rememberLastKnownHostConfig(cascadeConfig, customAgentSpec) {
+    if (!isCompleteCascadeConfig(cascadeConfig)) return;
+    const validSpec = isValidCustomAgentSpec(customAgentSpec)
+      ? customAgentSpec
+      : (isValidCustomAgentSpec(lastKnownHostConfig?.customAgentSpec) ? lastKnownHostConfig.customAgentSpec : null);
+    lastKnownHostConfig = {
+      cascadeConfig,
+      customAgentSpec: validSpec,
+      capturedAt: Date.now(),
+    };
+  }
+
   function rememberCapturedConfig(cascadeId, cascadeConfig, customAgentSpec) {
     const key = String(cascadeId || '').trim().toLowerCase();
     if (!key || !isCompleteCascadeConfig(cascadeConfig)) return;
+    const validSpec = isValidCustomAgentSpec(customAgentSpec) ? customAgentSpec : null;
     if (capturedConfigs.has(key)) capturedConfigs.delete(key);
     capturedConfigs.set(key, {
       cascadeConfig,
-      customAgentSpec: customAgentSpec && typeof customAgentSpec === 'object' ? customAgentSpec : null,
+      customAgentSpec: validSpec,
       capturedAt: Date.now(),
     });
+    rememberLastKnownHostConfig(cascadeConfig, validSpec);
     while (capturedConfigs.size > MAX_CAPTURED_CONFIGS) {
       const oldest = capturedConfigs.keys().next().value;
       if (oldest === undefined) break;
       capturedConfigs.delete(oldest);
     }
+  }
+
+  function findLiveHostConfig() {
+    const anchors = [doc.querySelector(BOX_SEL), getActiveConvView()].filter(Boolean);
+    if (!anchors.length) return null;
+
+    let resolveConfigFn = null;
+    let directCascadeConfig = null;
+    let liveAgentSpec = null;
+    const visited = new Set();
+
+    for (const a of anchors) {
+      for (const k in a) {
+        if (!k.startsWith('__reactFiber') && !k.startsWith('__reactContainer')) continue;
+        let f = safe(() => a[k]);
+        if (f?.current && typeof f.current === 'object') f = f.current;
+        for (let h = 0; f && h < 45; f = f.return, h += 1) {
+          if (visited.has(f)) continue;
+          visited.add(f);
+          let st = f.memoizedState;
+          for (let idx = 0; st && idx < 6000; st = st.next, idx += 1) {
+            const m = st.memoizedState;
+            const val = Array.isArray(m) ? m[0] : m;
+            if (!val || typeof val !== 'object') continue;
+            if (!resolveConfigFn && typeof val.resolveConfig === 'function') {
+              resolveConfigFn = val.resolveConfig;
+            }
+            if (!directCascadeConfig) {
+              if (val.$typeName === 'exa.cortex_pb.CascadeConfig' && isCompleteCascadeConfig(val)) {
+                directCascadeConfig = val;
+              } else if (val.config?.$typeName === 'exa.cortex_pb.CascadeConfig' && isCompleteCascadeConfig(val.config)) {
+                directCascadeConfig = val.config;
+              }
+            }
+            if (!liveAgentSpec) {
+              if (val.customAgentSpec && isValidCustomAgentSpec(val.customAgentSpec) && val.customAgentSpec.config?.case === 'builtinAgent') {
+                liveAgentSpec = val.customAgentSpec;
+              } else if (val.$typeName === 'exa.cortex_pb.CustomAgentSpec' && isValidCustomAgentSpec(val)) {
+                liveAgentSpec = val;
+              } else if (val.config?.case === 'builtinAgent' && isValidCustomAgentSpec(val)) {
+                liveAgentSpec = val;
+              }
+            }
+            if (resolveConfigFn && liveAgentSpec) break;
+          }
+          if (resolveConfigFn && liveAgentSpec) break;
+        }
+        if (resolveConfigFn && liveAgentSpec) break;
+      }
+      if (resolveConfigFn && liveAgentSpec) break;
+    }
+
+    let cascadeConfig = null;
+    if (resolveConfigFn) {
+      const resolved = safe(() => resolveConfigFn({}));
+      if (isCompleteCascadeConfig(resolved)) cascadeConfig = resolved;
+    }
+    if (!cascadeConfig && isCompleteCascadeConfig(directCascadeConfig)) {
+      cascadeConfig = directCascadeConfig;
+    }
+    if (!cascadeConfig) return null;
+
+    const validSpec = isValidCustomAgentSpec(liveAgentSpec)
+      ? liveAgentSpec
+      : (isValidCustomAgentSpec(lastKnownHostConfig?.customAgentSpec) ? lastKnownHostConfig.customAgentSpec : null);
+    rememberLastKnownHostConfig(cascadeConfig, validSpec);
+    return {
+      cascadeConfig,
+      customAgentSpec: validSpec,
+      source: 'fiber-live',
+    };
   }
 
   function ensureSendTap(ls) {
@@ -755,6 +857,8 @@
         const cid = typeof req?.cascadeId === 'string' ? req.cascadeId.trim().toLowerCase() : '';
         if (cid && isCompleteCascadeConfig(req?.cascadeConfig)) {
           rememberCapturedConfig(cid, req.cascadeConfig, req.customAgentSpec ?? null);
+        } else if (isCompleteCascadeConfig(req?.cascadeConfig)) {
+          rememberLastKnownHostConfig(req.cascadeConfig, req.customAgentSpec ?? null);
         }
       });
       return orig.apply(this, args);
@@ -794,10 +898,9 @@
 
   async function resolvePreservedConfig(cascadeId, services) {
     const cidKey = String(cascadeId || '').trim().toLowerCase();
-    if (!cidKey) return null;
 
-    // 1. Prefer authoritative last USER_INPUT config from Language Server trajectory steps.
-    if (typeof services?.ls?.getCascadeTrajectorySteps === 'function') {
+    // 1. Prefer authoritative last USER_INPUT config from Language Server trajectory steps (IDE builds).
+    if (cidKey && typeof services?.ls?.getCascadeTrajectorySteps === 'function') {
       try {
         const summary = safe(() => services?.store?.getState?.()?.trajectorySummaries?.summaries?.[cascadeId]
           || services?.store?.getState?.()?.trajectorySummaries?.summaries?.[cidKey]);
@@ -817,7 +920,7 @@
             rememberCapturedConfig(cidKey, extracted.userConfig, extracted.userAgentSpec);
             return {
               cascadeConfig: extracted.userConfig,
-              customAgentSpec: extracted.userAgentSpec,
+              customAgentSpec: isValidCustomAgentSpec(extracted.userAgentSpec) ? extracted.userAgentSpec : null,
               source: 'ls-steps',
             };
           }
@@ -825,30 +928,269 @@
       } catch {}
     }
 
-    // 2. Fallback to passively captured complete host config from recent normal send in this session.
-    const cached = capturedConfigs.get(cidKey);
-    if (cached && isCompleteCascadeConfig(cached.cascadeConfig)) {
+    // 2. Passively captured complete host config from recent normal send in this exact session.
+    if (cidKey) {
+      const cached = capturedConfigs.get(cidKey);
+      if (cached && isCompleteCascadeConfig(cached.cascadeConfig)) {
+        const live = (!isValidCustomAgentSpec(cached.customAgentSpec)) ? findLiveHostConfig() : null;
+        return {
+          cascadeConfig: cached.cascadeConfig,
+          customAgentSpec: isValidCustomAgentSpec(cached.customAgentSpec)
+            ? cached.customAgentSpec
+            : (live?.customAgentSpec ?? lastKnownHostConfig?.customAgentSpec ?? null),
+          source: 'captured-send',
+        };
+      }
+    }
+
+    // 3. Antigravity App trajectory (`getCascadeTrajectory`): carries authoritative `userAgentSpec`
+    //    (and optionally `userConfig`), which pairs with the live Fiber `CascadeConfig`.
+    let trajAgentSpec = null;
+    if (cidKey && typeof services?.ls?.getCascadeTrajectory === 'function') {
+      try {
+        const res = await Promise.race([
+          services.ls.getCascadeTrajectory({ cascadeId }),
+          new Promise((_, rej) => G.setTimeout(() => rej(new Error('traj-timeout')), 3000)),
+        ]);
+        const steps = Array.isArray(res?.trajectory?.steps)
+          ? res.trajectory.steps
+          : (Array.isArray(res?.steps) ? res.steps : []);
+        for (let i = steps.length - 1; i >= 0; i -= 1) {
+          const extracted = extractUserInputFromStep(steps[i]);
+          if (!extracted) continue;
+          if (!trajAgentSpec && isValidCustomAgentSpec(extracted.userAgentSpec)) {
+            trajAgentSpec = extracted.userAgentSpec;
+          }
+          if (isCompleteCascadeConfig(extracted.userConfig)) {
+            rememberCapturedConfig(cidKey, extracted.userConfig, extracted.userAgentSpec);
+            return {
+              cascadeConfig: extracted.userConfig,
+              customAgentSpec: isValidCustomAgentSpec(extracted.userAgentSpec) ? extracted.userAgentSpec : trajAgentSpec,
+              source: 'ls-trajectory',
+            };
+          }
+          if (trajAgentSpec) break;
+        }
+      } catch {}
+    }
+
+    // 4. Live Antigravity host Fiber config (`bfd().resolveConfig` + `KTc().customAgentSpec`).
+    const live = findLiveHostConfig();
+    if (live && isCompleteCascadeConfig(live.cascadeConfig)) {
+      const mergedSpec = trajAgentSpec || live.customAgentSpec || null;
       return {
-        cascadeConfig: cached.cascadeConfig,
-        customAgentSpec: cached.customAgentSpec,
-        source: 'captured-send',
+        cascadeConfig: live.cascadeConfig,
+        customAgentSpec: mergedSpec,
+        source: trajAgentSpec ? 'ls-trajectory+fiber-live' : 'fiber-live',
       };
+    }
+
+    // 5. Last known host config captured earlier on this page (e.g., if user navigated to Settings).
+    if (lastKnownHostConfig && isCompleteCascadeConfig(lastKnownHostConfig.cascadeConfig)) {
+      return {
+        cascadeConfig: lastKnownHostConfig.cascadeConfig,
+        customAgentSpec: trajAgentSpec || lastKnownHostConfig.customAgentSpec || null,
+        source: trajAgentSpec ? 'ls-trajectory+cached-host' : 'cached-host',
+      };
+    }
+
+    return null;
+  }
+
+  function parseNumericModel(val) {
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) return val;
+    if (typeof val === 'string' && /^\d+$/.test(val.trim())) {
+      const n = Number(val.trim());
+      if (Number.isFinite(n) && n > 0) return n;
     }
     return null;
   }
 
   function cloneConfigWithModelIfChanged(cascadeConfig, modelValue) {
-    const hasModel = modelValue !== undefined && modelValue !== null && modelValue !== '';
-    if (!hasModel) return cascadeConfig;
+    const numericModel = parseNumericModel(modelValue);
+    if (numericModel === null) return cascadeConfig;
     const prevModel = cascadeConfig?.plannerConfig?.planModel;
-    if (prevModel === modelValue) return cascadeConfig;
-    return {
-      ...cascadeConfig,
-      plannerConfig: {
-        ...cascadeConfig.plannerConfig,
-        planModel: modelValue,
-      },
+    if (prevModel === numericModel) return cascadeConfig;
+    const nextPlanner = {
+      ...cascadeConfig.plannerConfig,
+      planModel: numericModel,
     };
+    // Match Antigravity's $ed(): switching model clears incompatible orchestrator/custom overrides.
+    delete nextPlanner.planExecuteConfig;
+    delete nextPlanner.customModelInfoOverride;
+    const nextCfg = {
+      ...cascadeConfig,
+      plannerConfig: nextPlanner,
+    };
+    delete nextCfg.checkpointConfig;
+    return nextCfg;
+  }
+
+  function sanitizeAgentSpecForConfig(customAgentSpec, cascadeConfig) {
+    if (!customAgentSpec || typeof customAgentSpec !== 'object') return customAgentSpec;
+    const hasPlanExec = Boolean(cascadeConfig?.plannerConfig?.planExecuteConfig?.executionModel);
+    const cfg = customAgentSpec.config;
+    const agentType = cfg?.case === 'builtinAgent' ? cfg.value?.agentType : null;
+    if (!hasPlanExec && agentType?.case === 'defaultAgent' && agentType.value?.planExecute) {
+      return {
+        ...customAgentSpec,
+        config: {
+          ...cfg,
+          value: {
+            ...cfg.value,
+            agentType: {
+              ...agentType,
+              value: {
+                ...agentType.value,
+                planExecute: false,
+              },
+            },
+          },
+        },
+      };
+    }
+    return customAgentSpec;
+  }
+
+  async function resolveNumericPlanModel({ model, modelResolvedBy, sourceCascadeId, targetCascadeId, services }) {
+    const direct = parseNumericModel(model);
+    if (direct !== null) return direct;
+
+    const want = String(model || '').trim().toLowerCase();
+    if (want) {
+      // 1. Match authoritative Language Server model catalog (modelId / displayName).
+      if (typeof services?.ls?.listAvailableModels === 'function') {
+        try {
+          const res = await Promise.race([
+            services.ls.listAvailableModels({}),
+            new Promise((_, rej) => G.setTimeout(() => rej(new Error('models-timeout')), 2500)),
+          ]);
+          const models = Array.isArray(res?.models) ? res.models : [];
+          for (const m of models) {
+            const mId = String(m?.modelId || '').trim().toLowerCase();
+            const dName = String(m?.displayName || '').trim().toLowerCase();
+            if ((mId && mId === want) || (dName && dName === want)) {
+              const num = parseNumericModel(m?.model);
+              if (num !== null) return num;
+            }
+          }
+        } catch {}
+      }
+
+      // 2. Match Redux store clientModelConfigs by display label.
+      const clientConfigs = safe(() => services?.store?.getState?.()?.userStatus?.cascadeModelConfigData?.clientModelConfigs);
+      if (Array.isArray(clientConfigs)) {
+        for (const c of clientConfigs) {
+          const lbl = String(c?.label || '').trim().toLowerCase();
+          if (lbl && lbl === want) {
+            const num = parseNumericModel(c?.modelOrAlias?.choice?.value ?? c?.modelOrAlias?.model);
+            if (num !== null) return num;
+          }
+        }
+      }
+    }
+
+    // 3. Read backend-resolved numeric model from the newly created empty conversation's staticConfig.
+    //    This natively resolves tier aliases ("flash", "pro", "flash_lite") and any future aliases.
+    if (targetCascadeId && typeof services?.ls?.getCascadeTrajectory === 'function') {
+      try {
+        const res = await Promise.race([
+          services.ls.getCascadeTrajectory({ cascadeId: targetCascadeId }),
+          new Promise((_, rej) => G.setTimeout(() => rej(new Error('static-model-timeout')), 2500)),
+        ]);
+        const staticModel = parseNumericModel(res?.trajectory?.metadata?.staticConfig?.config?.value?.model);
+        if (staticModel !== null) return staticModel;
+      } catch {}
+    }
+
+    // 4. For inherited (non-explicit-override) launches, fall back to source conversation's store selection.
+    const isExplicitOverride = modelResolvedBy === 'cli' || modelResolvedBy === 'comment';
+    if (!isExplicitOverride && sourceCascadeId) {
+      const state = safe(() => services?.store?.getState?.());
+      const byConv = state?.modelSelection?.byConversation?.[sourceCascadeId]
+        || state?.modelSelection?.byConversation?.[String(sourceCascadeId).toLowerCase()];
+      const fromStore = parseNumericModel(byConv?.model ?? byConv?.value);
+      if (fromStore !== null) return fromStore;
+    }
+
+    return null;
+  }
+
+  async function sendHandoffInitialMessage(opts = {}) {
+    if (disposed) return { ok: false, reason: 'disposed' };
+    const targetCascadeId = String(opts?.targetCascadeId || '').trim();
+    const sourceCascadeId = String(opts?.sourceCascadeId || '').trim();
+    const text = String(opts?.text || '').trim();
+    const model = opts?.model;
+    const modelResolvedBy = String(opts?.modelResolvedBy || '').trim();
+
+    if (!GUID_RE.test(targetCascadeId)) return { ok: false, reason: 'invalid-target-id' };
+    if (!text) return { ok: false, reason: 'empty-text' };
+
+    const services = findHostServices(sourceCascadeId || targetCascadeId);
+    if (services?.ls) ensureSendTap(services.ls);
+    if (!services?.ls || typeof services.ls.sendUserCascadeMessage !== 'function') {
+      return { ok: false, reason: 'no-ls-client' };
+    }
+
+    const preserved = await resolvePreservedConfig(sourceCascadeId || '', services);
+    if (!preserved || !isCompleteCascadeConfig(preserved.cascadeConfig)) {
+      return { ok: false, reason: 'incomplete-cascade-config' };
+    }
+
+    const agentSpec = isValidCustomAgentSpec(preserved.customAgentSpec)
+      ? preserved.customAgentSpec
+      : (isValidCustomAgentSpec(lastKnownHostConfig?.customAgentSpec) ? lastKnownHostConfig.customAgentSpec : null);
+
+    // On Antigravity App (Hub) hosts, omitting `customAgentSpec` (or passing surface: 0) causes
+    // Turn 1 to use the stripped UNSPECIFIED surface prefix and wipe Prompt Cache on Turn 2.
+    const requiresAgentSpec = typeof services.ls.getCascadeTrajectory === 'function' || preserved.source !== 'ls-steps';
+    if (requiresAgentSpec && !isValidCustomAgentSpec(agentSpec)) {
+      return { ok: false, reason: 'missing-valid-agent-spec' };
+    }
+
+    const numericModel = await resolveNumericPlanModel({
+      model,
+      modelResolvedBy,
+      sourceCascadeId,
+      targetCascadeId,
+      services,
+    });
+    const isExplicitOverride = (modelResolvedBy === 'cli' || modelResolvedBy === 'comment') && Boolean(String(model || '').trim());
+    if (isExplicitOverride && numericModel === null) {
+      return { ok: false, reason: 'unresolved-model-override' };
+    }
+
+    const finalConfig = cloneConfigWithModelIfChanged(preserved.cascadeConfig, numericModel);
+    const finalAgentSpec = sanitizeAgentSpecForConfig(agentSpec, finalConfig);
+
+    const payload = {
+      cascadeId: targetCascadeId,
+      items: [{ chunk: { case: 'text', value: text } }],
+      media: [],
+      cascadeConfig: finalConfig,
+      deliveryStrategy: 1,
+    };
+    if (finalAgentSpec && typeof finalAgentSpec === 'object') {
+      payload.customAgentSpec = finalAgentSpec;
+    }
+
+    try {
+      await services.ls.sendUserCascadeMessage(payload);
+      return {
+        ok: true,
+        method: 'cdp-host-rpc',
+        configSource: preserved.source,
+        planModel: finalConfig?.plannerConfig?.planModel ?? null,
+        surface: finalAgentSpec?.config?.value?.agentType?.value?.surface ?? null,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        reason: 'rpc-error',
+        error: String(err?.message || err).slice(0, 240),
+      };
+    }
   }
 
   function buildPreservedPayload(cascadeId, services, preserved, useTextFallback = false) {
@@ -869,15 +1211,17 @@
           },
         }]
       : [{ chunk: { case: 'text', value: '/handoff' } }];
+    const finalConfig = cloneConfigWithModelIfChanged(preserved.cascadeConfig, services?.modelValue);
+    const finalAgentSpec = sanitizeAgentSpecForConfig(preserved.customAgentSpec, finalConfig);
     const payload = {
       cascadeId,
       items,
       media: [],
-      cascadeConfig: cloneConfigWithModelIfChanged(preserved.cascadeConfig, services?.modelValue),
+      cascadeConfig: finalConfig,
       deliveryStrategy: 1,
     };
-    if (preserved.customAgentSpec && typeof preserved.customAgentSpec === 'object') {
-      payload.customAgentSpec = preserved.customAgentSpec;
+    if (finalAgentSpec && typeof finalAgentSpec === 'object') {
+      payload.customAgentSpec = finalAgentSpec;
     }
     return payload;
   }
@@ -1277,6 +1621,7 @@
     closePopover();
     restoreSendTaps();
     capturedConfigs.clear();
+    lastKnownHostConfig = null;
     if (syncRaf) { G.cancelAnimationFrame(syncRaf); syncRaf = 0; }
     if (retryTimer) { G.clearInterval(retryTimer); retryTimer = null; }
     if (toastTimer) { G.clearTimeout(toastTimer); toastTimer = null; }
@@ -1298,10 +1643,15 @@
     openPopoverAt,
     closePopover,
     executeHandoff,
+    sendHandoffInitialMessage,
     _internal: {
       isCompleteCascadeConfig,
+      isValidCustomAgentSpec,
       extractUserInputFromStep,
       cloneConfigWithModelIfChanged,
+      sanitizeAgentSpecForConfig,
+      resolveNumericPlanModel,
+      findLiveHostConfig,
       buildPreservedPayload,
       resolvePreservedConfig,
       rememberCapturedConfig,
@@ -1311,14 +1661,16 @@
     },
     buildDryRun: () => {
       const cid = getActiveCascadeId();
-      const svcs = cid ? findHostServices(cid) : null;
+      const svcs = cid ? findHostServices(cid) : findHostServices('');
       if (svcs?.ls) ensureSendTap(svcs.ls);
       const comp = inspectComposer();
       const cached = cid ? capturedConfigs.get(cid.toLowerCase()) || null : null;
+      const live = findLiveHostConfig();
       const hasCapturedConfig = Boolean(cached && isCompleteCascadeConfig(cached.cascadeConfig));
+      const hasLiveHostConfig = Boolean(live && isCompleteCascadeConfig(live.cascadeConfig));
       const strategy = comp.available && !comp.hasDraft
         ? 'composer-native'
-        : (hasCapturedConfig || typeof svcs?.ls?.getCascadeTrajectorySteps === 'function')
+        : (hasCapturedConfig || hasLiveHostConfig || typeof svcs?.ls?.getCascadeTrajectorySteps === 'function' || typeof svcs?.ls?.getCascadeTrajectory === 'function')
           ? 'rpc-preserved'
           : 'blocked-no-config';
       return {
@@ -1328,7 +1680,10 @@
         hasDraft: comp.hasDraft,
         hasLs: Boolean(svcs?.ls),
         hasStepsRpc: typeof svcs?.ls?.getCascadeTrajectorySteps === 'function',
+        hasTrajectoryRpc: typeof svcs?.ls?.getCascadeTrajectory === 'function',
         hasCapturedConfig,
+        hasLiveHostConfig,
+        hasValidLiveAgentSpec: Boolean(isValidCustomAgentSpec(live?.customAgentSpec)),
         hasStore: Boolean(svcs?.store),
         hasHandoffCmd: Boolean(svcs?.handoffInfo),
         modelValue: svcs?.modelValue ?? null,
@@ -1337,7 +1692,9 @@
           const a = findAnchorTarget();
           return a ? { reason: a.reason, beforeId: a.before?.id || null, beforeTag: a.before?.tagName || null } : null;
         })(),
-        payload: cid && hasCapturedConfig ? buildPreservedPayload(cid, svcs, cached, false) : null,
+        payload: cid && (hasCapturedConfig || hasLiveHostConfig)
+          ? buildPreservedPayload(cid, svcs, hasCapturedConfig ? cached : live, false)
+          : null,
       };
     },
     getStatus: () => ({

@@ -33,9 +33,10 @@ Core strategy: **90% structured `/handoff` relay to a clean session + 10% warm-c
 | `mcp_config.json` | Registers zero-tool MCP Stdio keepalive (`tools/list: []`, 0 token overhead) for the composer `Handoff` button |
 | `scripts/handoff-ui-mcp.mjs` | Zero-dependency MCP keepalive & CDP injector with `/json/version` verification, one-shot `agy -p` exclusion, and **`mtime` + SHA-256 hot-reload** |
 | `scripts/handoff-ui-client.js` | Open Shadow DOM composer button & click-point portal popover that inherits host `--ag-prism-*` theme variables with built-in light/dark fallbacks |
+| `scripts/lib/cdp.mjs` | Shared zero-dependency CDP target discovery, `/json/version` identity check, page filter, and `Runtime.evaluate` helper |
 | `scripts/lib/transcript.mjs` | Shared bounded tail reader (`256 KB → 1 MB` auto-expansion), arg unwrapper, model detector, and `PLANNER_RESPONSE` parser |
 | `scripts/context-monitor.mjs` | Stateless monitor hook (`invocationNum > 0` zero-I/O fast path) and read-only `--status` CLI inspector |
-| `scripts/create-handoff.mjs` | Fixed no-arg `/handoff` conversation launcher (inherits `projectId`, `environmentId`, `conversationGroupId`, and model via `GetConversation`) |
+| `scripts/create-handoff.mjs` | Fixed no-arg `/handoff` conversation launcher: creates an empty session via `CreateConversation` (inheriting `projectId`, `environmentId`, `conversationGroupId`, and model) and silently dispatches Turn 1 over local CDP with full host `cascadeConfig` + `customAgentSpec` (`surface: HUB`) to eliminate Turn 1→2 Prompt Cache wipes, degrading safely to an empty session if no renderer is reachable |
 | `skills/handoff/SKILL.md` | `/handoff` skill generating a concise 6-section white-box handoff doc (`60–150` lines) and relaying into a fresh session |
 
 ## Composer Handoff Button
@@ -43,7 +44,7 @@ Core strategy: **90% structured `/handoff` relay to a clean session + 10% warm-c
 - **Zero-ASAR & Zero-Token Overhead**: Lives inside a zero-tool MCP stdio process (`tools/list: []`) that automatically starts/stops with the plugin and disposes its button cleanly on shutdown.
 - **Hot-Reload**: Editing `scripts/handoff-ui-client.js` triggers an automatic `mtime` / `size` check and SHA-256 revision bump in `handoff-ui-mcp.mjs`; the live UI swaps cleanly on the next 3 s poll tick without restarting Antigravity.
 - **Theme-Adaptive**: Inherits `--ag-prism-*` CSS variables across Open Shadow DOM (blends seamlessly with `obsidian-prism` frosted themes) and falls back gracefully to built-in light/dark styles when absent.
-- **Cache-Safe Trigger**: When the composer is empty, confirmation prefers **native Composer submission** so Antigravity builds the exact full `cascadeConfig` and `customAgentSpec` natively (zero protocol drift, zero Prompt Cache invalidation). When a draft is present (or native submit is unavailable), it clones the full `userConfig` + `userAgentSpec` from the latest `USER_INPUT` step (`getCascadeTrajectorySteps`) or a read-only passive tap on host sends before calling `sendUserCascadeMessage`, and **refuses to send a stripped `cascadeConfig`** if no complete config is available.
+- **Cache-Safe Trigger & Initial Relay**: When the composer is empty, confirmation prefers **native Composer submission** so Antigravity builds the exact full `cascadeConfig` and `customAgentSpec` natively. When a draft is present (or native submit is unavailable), it resolves the full host config via multi-layer lossless discovery (LS trajectory steps/metadata, passive send tap, and live React Fiber `resolveConfig` + `customAgentSpec`) before calling `sendUserCascadeMessage`. The same lossless host RPC (`sendHandoffInitialMessage`) powers `create-handoff.mjs` so newly created handoff sessions start Turn 1 with full `surface: HUB` prefixes and **never send stripped configs** that wipe Prompt Cache.
 
 ## Monitoring & Thresholds
 

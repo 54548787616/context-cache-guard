@@ -18,6 +18,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
+  cdpEval,
+  discoverEligibleTargets,
+} from './lib/cdp.mjs';
+import {
   TAIL_BYTES,
   EXTENDED_TAIL_BYTES,
   HANDOFF_BASENAME_RE,
@@ -29,6 +33,7 @@ import {
 } from './lib/transcript.mjs';
 
 const RPC_TIMEOUT_MS = 15000;
+const CDP_DISPATCH_TIMEOUT_MS = 12000;
 const PRIOR_TURN_MAX_AGE_MS = 10 * 60 * 1000;
 const LATEST_DIR_MAX_AGE_MS = 120 * 1000;
 const DEFAULT_HANDOFF_DIR = (process.env.HANDOFF_DIR || path.join(os.homedir(), '.gemini', 'handoff')).trim();
@@ -399,6 +404,258 @@ async function fetchSourceConversationContext(lsAddr, csrfToken, sourceConvId) {
   }
 }
 
+function buildCreateRequestBody({ title, model, tags, effectiveProjectId, environmentId }) {
+  // Intentionally omit `prompt`: CreateConversation does not accept full `cascadeConfig` or
+  // `customAgentSpec` (surface=HUB), so starting Turn 1 via CreateConversation produces a
+  // stripped static prefix that resets Prompt Cache to 0% on Turn 2. Instead we create an empty
+  // conversation here and dispatch Turn 1 losslessly via the live Antigravity renderer RPC.
+  const requestBody = {
+    title,
+    model,
+    tags,
+  };
+  if (effectiveProjectId) {
+    requestBody.projectId = effectiveProjectId;
+    if (environmentId) {
+      requestBody.environmentId = environmentId;
+    }
+  }
+  return requestBody;
+}
+
+function buildStandaloneCdpDispatchExpr(opts) {
+  return `(async (opts) => {
+    try {
+      if (typeof window !== 'undefined' && typeof window.__ccgHandoffUi?.sendHandoffInitialMessage === 'function') {
+        return await window.__ccgHandoffUi.sendHandoffInitialMessage(opts);
+      }
+      const doc = document;
+      const isComplete = (cfg) => {
+        if (!cfg || typeof cfg !== 'object') return false;
+        const p = cfg.plannerConfig;
+        if (!p || typeof p !== 'object') return false;
+        if (cfg.checkpointConfig && typeof cfg.checkpointConfig === 'object') return true;
+        if (cfg.executorConfig && typeof cfg.executorConfig === 'object' && Object.keys(cfg.executorConfig).length > 0) return true;
+        return Object.keys(p).some((k) => k !== 'planModel' && p[k] !== undefined && p[k] !== null);
+      };
+      const isValidSpec = (spec) => {
+        if (!spec || typeof spec !== 'object') return false;
+        if (spec.config?.case === 'builtinAgent') {
+          const at = spec.config.value?.agentType;
+          if (at?.case === 'defaultAgent') {
+            const s = Number(at.value?.surface ?? 0);
+            if (!Number.isFinite(s) || s <= 0) return false;
+          }
+        }
+        return Object.keys(spec).length > 0;
+      };
+      const parseNum = (v) => {
+        if (typeof v === 'number' && Number.isFinite(v) && v > 0) return v;
+        if (typeof v === 'string' && /^\\d+$/.test(v.trim())) {
+          const n = Number(v.trim());
+          return Number.isFinite(n) && n > 0 ? n : null;
+        }
+        return null;
+      };
+      const anchors = [
+        doc.querySelector('[data-testid="agent-input-box"]'),
+        doc.querySelector('[data-testid="conversation-view"]'),
+        doc.getElementById('root'),
+      ].filter(Boolean);
+      let ls = null, store = null, resolveConfigFn = null, directCfg = null, liveSpec = null;
+      const seen = new Set();
+      const q = [];
+      const inspectObj = (c) => {
+        if (!c || typeof c !== 'object') return;
+        if (!ls && typeof c.sendUserCascadeMessage === 'function') ls = c;
+        if (!ls && typeof c.languageServerClient?.sendUserCascadeMessage === 'function') ls = c.languageServerClient;
+        if (!store && typeof c.getState === 'function' && typeof c.dispatch === 'function') store = c;
+      };
+      for (const a of anchors) {
+        for (const k in a) {
+          if (!k.startsWith('__reactFiber') && !k.startsWith('__reactContainer')) continue;
+          const f0 = a[k];
+          if (!f0 || typeof f0 !== 'object') continue;
+          const start = f0.current && typeof f0.current === 'object' ? f0.current : f0;
+          q.push(start);
+          for (let f = start, h = 0; f && h < 45; f = f.return, h += 1) {
+            if (seen.has(f)) continue;
+            seen.add(f);
+            const p = f.memoizedProps;
+            if (p && typeof p === 'object') {
+              for (const c of [p, p.value, p.client, p.store, p.manager, p.agentManager]) inspectObj(c);
+            }
+            if (f.stateNode && typeof f.stateNode === 'object') {
+              inspectObj(f.stateNode);
+              inspectObj(f.stateNode.store);
+            }
+            let dep = f.dependencies?.firstContext;
+            for (let i = 0; dep && i < 24; dep = dep.next, i += 1) {
+              inspectObj(dep.memoizedValue);
+              inspectObj(dep.context?._currentValue);
+            }
+            let st = f.memoizedState;
+            for (let idx = 0; st && idx < 6000; st = st.next, idx += 1) {
+              const m = st.memoizedState;
+              const val = Array.isArray(m) ? m[0] : m;
+              if (!val || typeof val !== 'object') continue;
+              if (!resolveConfigFn && typeof val.resolveConfig === 'function') resolveConfigFn = val.resolveConfig;
+              if (!directCfg && val.$typeName === 'exa.cortex_pb.CascadeConfig' && isComplete(val)) directCfg = val;
+              if (!liveSpec && val.customAgentSpec?.config?.case === 'builtinAgent' && isValidSpec(val.customAgentSpec)) liveSpec = val.customAgentSpec;
+              if (!liveSpec && val.$typeName === 'exa.cortex_pb.CustomAgentSpec' && isValidSpec(val)) liveSpec = val;
+            }
+          }
+        }
+      }
+      for (let i = 0; i < q.length && seen.size < 600 && (!ls || !store); i += 1) {
+        const f = q[i];
+        if (!f) continue;
+        if (!seen.has(f)) {
+          seen.add(f);
+          const p = f.memoizedProps;
+          if (p && typeof p === 'object') {
+            for (const c of [p, p.value, p.client, p.store, p.manager, p.agentManager]) inspectObj(c);
+          }
+          if (f.stateNode && typeof f.stateNode === 'object') {
+            inspectObj(f.stateNode);
+            inspectObj(f.stateNode.store);
+          }
+          let dep = f.dependencies?.firstContext;
+          for (let j = 0; dep && j < 24; dep = dep.next, j += 1) {
+            inspectObj(dep.memoizedValue);
+            inspectObj(dep.context?._currentValue);
+          }
+        }
+        if (f.child && !seen.has(f.child)) q.push(f.child);
+        if (f.sibling && !seen.has(f.sibling)) q.push(f.sibling);
+      }
+      if (!ls || typeof ls.sendUserCascadeMessage !== 'function') return { ok: false, reason: 'no-ls-client' };
+      let cascadeConfig = null;
+      if (resolveConfigFn) {
+        try { const r = resolveConfigFn({}); if (isComplete(r)) cascadeConfig = r; } catch {}
+      }
+      if (!cascadeConfig && isComplete(directCfg)) cascadeConfig = directCfg;
+      if (!cascadeConfig) return { ok: false, reason: 'incomplete-cascade-config' };
+      if (!isValidSpec(liveSpec)) return { ok: false, reason: 'missing-valid-agent-spec' };
+
+      let numericModel = parseNum(opts.model);
+      const want = String(opts.model || '').trim().toLowerCase();
+      if (numericModel === null && want && typeof ls.listAvailableModels === 'function') {
+        try {
+          const am = await ls.listAvailableModels({});
+          for (const m of am?.models || []) {
+            if (String(m?.modelId || '').toLowerCase() === want || String(m?.displayName || '').toLowerCase() === want) {
+              numericModel = parseNum(m?.model);
+              if (numericModel !== null) break;
+            }
+          }
+        } catch {}
+      }
+      if (numericModel === null && opts.targetCascadeId && typeof ls.getCascadeTrajectory === 'function') {
+        try {
+          const tr = await ls.getCascadeTrajectory({ cascadeId: opts.targetCascadeId });
+          numericModel = parseNum(tr?.trajectory?.metadata?.staticConfig?.config?.value?.model);
+        } catch {}
+      }
+      const isExplicit = (opts.modelResolvedBy === 'cli' || opts.modelResolvedBy === 'comment') && Boolean(want);
+      if (numericModel === null && !isExplicit && opts.sourceCascadeId) {
+        const st = store?.getState?.();
+        const byConv = st?.modelSelection?.byConversation?.[opts.sourceCascadeId]
+          || st?.modelSelection?.byConversation?.[String(opts.sourceCascadeId).toLowerCase()];
+        numericModel = parseNum(byConv?.model ?? byConv?.value);
+      }
+      if (isExplicit && numericModel === null) return { ok: false, reason: 'unresolved-model-override' };
+
+      let finalConfig = cascadeConfig;
+      if (numericModel !== null && cascadeConfig.plannerConfig?.planModel !== numericModel) {
+        const nextPlanner = { ...cascadeConfig.plannerConfig, planModel: numericModel };
+        delete nextPlanner.planExecuteConfig;
+        delete nextPlanner.customModelInfoOverride;
+        finalConfig = { ...cascadeConfig, plannerConfig: nextPlanner };
+        delete finalConfig.checkpointConfig;
+      }
+      let finalSpec = liveSpec;
+      const hasPlanExec = Boolean(finalConfig.plannerConfig?.planExecuteConfig?.executionModel);
+      if (!hasPlanExec && finalSpec.config?.case === 'builtinAgent' && finalSpec.config.value?.agentType?.case === 'defaultAgent' && finalSpec.config.value.agentType.value?.planExecute) {
+        finalSpec = {
+          ...finalSpec,
+          config: {
+            ...finalSpec.config,
+            value: {
+              ...finalSpec.config.value,
+              agentType: {
+                ...finalSpec.config.value.agentType,
+                value: { ...finalSpec.config.value.agentType.value, planExecute: false },
+              },
+            },
+          },
+        };
+      }
+      await ls.sendUserCascadeMessage({
+        cascadeId: opts.targetCascadeId,
+        items: [{ chunk: { case: 'text', value: opts.text } }],
+        media: [],
+        cascadeConfig: finalConfig,
+        customAgentSpec: finalSpec,
+        deliveryStrategy: 1,
+      });
+      return {
+        ok: true,
+        method: 'cdp-standalone-rpc',
+        configSource: 'fiber-live',
+        planModel: finalConfig.plannerConfig?.planModel ?? null,
+        surface: finalSpec.config?.value?.agentType?.value?.surface ?? null,
+      };
+    } catch (err) {
+      return { ok: false, reason: 'cdp-eval-error', error: String(err?.message || err).slice(0, 240) };
+    }
+  })(${JSON.stringify(opts)})`;
+}
+
+async function dispatchInitialMessageViaCdp(
+  opts,
+  deps = { discoverEligibleTargets, cdpEval }
+) {
+  const discover = deps.discoverEligibleTargets || discoverEligibleTargets;
+  const evalFn = deps.cdpEval || cdpEval;
+  let targets = [];
+  try {
+    targets = await discover();
+  } catch (err) {
+    return { ok: false, reason: 'cdp-discovery-error', error: String(err?.message || err) };
+  }
+  if (!Array.isArray(targets) || targets.length === 0) {
+    return { ok: false, reason: 'no-cdp-target' };
+  }
+
+  const srcLower = String(opts?.sourceCascadeId || '').trim().toLowerCase();
+  const ordered = [...targets].sort((a, b) => {
+    const aMatch = srcLower && String(a?.url || '').toLowerCase().includes(srcLower) ? 1 : 0;
+    const bMatch = srcLower && String(b?.url || '').toLowerCase().includes(srcLower) ? 1 : 0;
+    return bMatch - aMatch;
+  });
+
+  const expr = buildStandaloneCdpDispatchExpr(opts);
+  let lastFailure = { ok: false, reason: 'cdp-dispatch-failed' };
+
+  for (const target of ordered) {
+    const wsUrl = target?.webSocketDebuggerUrl;
+    if (!wsUrl) continue;
+    try {
+      const res = await evalFn(wsUrl, expr, true, CDP_DISPATCH_TIMEOUT_MS);
+      if (res && res.ok === true) {
+        return res;
+      }
+      if (res && typeof res === 'object') {
+        lastFailure = res;
+      }
+    } catch (err) {
+      lastFailure = { ok: false, reason: 'cdp-eval-error', error: String(err?.message || err).slice(0, 240) };
+    }
+  }
+  return lastFailure;
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const transcriptPath = getEnvTranscriptPath();
@@ -451,18 +708,13 @@ async function main() {
     tags.push(fileInfo.slug);
   }
 
-  const requestBody = {
+  const requestBody = buildCreateRequestBody({
     title,
     model,
     tags,
-    prompt: [{ text: fallbackPrompt }],
-  };
-  if (effectiveProjectId) {
-    requestBody.projectId = effectiveProjectId;
-    if (sourceCtx.environmentId) {
-      requestBody.environmentId = sourceCtx.environmentId;
-    }
-  }
+    effectiveProjectId,
+    environmentId: sourceCtx.environmentId,
+  });
 
   const endpoint = `http://${lsAddr}/product.v1.ConversationService/CreateConversation`;
 
@@ -473,11 +725,13 @@ async function main() {
       hasCsrfToken: Boolean(csrfToken),
       resolvedBy: resolved.resolvedBy,
       modelResolvedBy,
+      launchStrategy: 'empty-create-plus-cdp-rpc',
       handoffPath: fileInfo.absPath || null,
       handoffUrl: fileInfo.absPath ? toFileUrl(fileInfo.absPath) : null,
       sourceConversationId: sourceConvId || null,
       conversationGroupId: sourceCtx.conversationGroupId || null,
       requestBody,
+      initialPrompt: fallbackPrompt,
     }, null, 2)}\n`);
     return;
   }
@@ -508,6 +762,16 @@ async function main() {
     }
   }
 
+  const dispatchRes = await dispatchInitialMessageViaCdp({
+    targetCascadeId: id,
+    sourceCascadeId: sourceConvId || '',
+    text: fallbackPrompt,
+    model,
+    modelResolvedBy,
+  });
+
+  const initialMessageSent = Boolean(dispatchRes?.ok);
+
   process.stdout.write(`${JSON.stringify({
     id,
     title,
@@ -518,6 +782,15 @@ async function main() {
     conversationGroupId: groupInherited ? sourceCtx.conversationGroupId : null,
     tags,
     resolvedBy: resolved.resolvedBy,
+    initialMessageSent,
+    launchMethod: initialMessageSent ? (dispatchRes.method || 'cdp-host-rpc') : 'empty-conversation-fallback',
+    configSource: initialMessageSent ? (dispatchRes.configSource || null) : null,
+    resolvedPlanModel: initialMessageSent ? (dispatchRes.planModel ?? null) : null,
+    agentSurface: initialMessageSent ? (dispatchRes.surface ?? null) : null,
+    ...(initialMessageSent ? {} : {
+      launchFallbackReason: dispatchRes?.reason || 'cdp-unavailable',
+      ...(dispatchRes?.error ? { launchFallbackError: dispatchRes.error } : {}),
+    }),
     handoffPath: fileInfo.absPath || null,
     handoffLink: fileInfo.absPath ? `[${path.basename(fileInfo.absPath)}](${toFileUrl(fileInfo.absPath)})` : null,
     conversationLink: `[${title}](conversation://${id})`,
@@ -525,7 +798,17 @@ async function main() {
   }, null, 2)}\n`);
 }
 
-main().catch((err) => {
-  process.stderr.write(`[create-handoff] ${err?.message || String(err)}\n`);
-  process.exit(1);
-});
+export {
+  parseArgs,
+  buildCreateRequestBody,
+  buildStandaloneCdpDispatchExpr,
+  dispatchInitialMessageViaCdp,
+};
+
+const isEntrypoint = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isEntrypoint) {
+  main().catch((err) => {
+    process.stderr.write(`[create-handoff] ${err?.message || String(err)}\n`);
+    process.exit(1);
+  });
+}

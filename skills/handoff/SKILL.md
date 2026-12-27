@@ -70,11 +70,13 @@ node ~/.gemini/config/plugins/context-cache-guard/scripts/create-handoff.mjs
 
 - **自动定位与上下文继承机制**：
   - 无参运行时，脚本会自动从当前会话 `transcript.jsonl`（先扫尾部 256 KB，未命中扩扫至 1 MB）优先定位**本轮**最新写入的 `HANDOFF-*.md`（跨轮次历史写入仅接受 10 分钟内新鲜文件）；目录安全兜底仅接受 `HANDOFF_DIR`（默认 `~/.gemini/handoff/`）中 **120 秒内**修改的文件，超时直接报错防止误拉旧交接或串项目。
-  - 自动调用只读 `GetConversation` 继承当前会话的 `projectId`、`environmentId` 与 `conversationGroupId`，自动附带 `['handoff', '<slug>']` 标签，读取 `transcript.jsonl` 继承模型（或从注释覆盖），再以 15 秒超时调用 `CreateConversation` 并输出包含 `id`、`model`、`handoffLink`、`conversationLink`、`fallbackPrompt` 的 JSON。
+  - 自动调用只读 `GetConversation` 继承当前会话的 `projectId`、`environmentId` 与 `conversationGroupId`，自动附带 `['handoff', '<slug>']` 标签，读取 `transcript.jsonl` 继承模型（或从注释覆盖）。
+  - **两阶段无损启窗（消除 Turn 1→2 缓存归零）**：先以省略 `prompt` 的 `CreateConversation`（15 秒超时）创建空会话并继承分组，再经本机 CDP 通道静默复用 Antigravity 宿主完整 `cascadeConfig` 与 `customAgentSpec`（`surface: HUB`）通过 `sendUserCascadeMessage` 发送首条开场指令（不抢焦点、不切标签页、不碰草稿），确保新会话 Turn 1 与 Turn 2 静态前缀完全一致。
+  - **安全降级护栏**：若渲染窗口不可达（如关闭至纯托盘、无头 CLI）或未获取到完整宿主配置，**严禁**发送残缺 `cascadeConfig` 或回退 API `prompt`，而是保留已建好的空会话并在 JSON 中返回 `initialMessageSent: false` 与 `launchFallbackReason`，由用户点开链接粘贴 `fallbackPrompt` 启动。
 - **兜底参数**：仅在磁盘无法落盘交接文件时，才退化为传 `--title "..." --prompt "..."`。
 
 ### 4. 最终交付格式
 完成后向用户精简返回以下三项：
 1. 交接文档链接：脚本输出的 `handoffLink`（如 `[HANDOFF-<slug>.md](file:///.../.gemini/handoff/HANDOFF-<slug>.md)`）
-2. 新会话链接：`[<新会话标题>](conversation://<new-conversation-id>)`（附所继承的模型 ID）
+2. 新会话链接：`[<新会话标题>](conversation://<new-conversation-id>)`（附所继承的模型 ID；若脚本返回 `initialMessageSent: false`，需明确提示“窗口不可达，已安全创建空会话未发送首条以防缓存失效，请点开链接粘贴下方开场指令”）
 3. 一行备用开场指令（直接使用脚本输出的 `fallbackPrompt`）。

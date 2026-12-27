@@ -17,12 +17,19 @@ import {
   handleMcpMessage,
   isEligiblePageTarget,
 } from '../scripts/handoff-ui-mcp.mjs';
+import {
+  buildCreateRequestBody,
+  buildStandaloneCdpDispatchExpr,
+  dispatchInitialMessageViaCdp,
+} from '../scripts/create-handoff.mjs';
+import { parsePortFile } from '../scripts/lib/cdp.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '..');
 const MONITOR_SCRIPT = path.join(ROOT, 'scripts', 'context-monitor.mjs');
 const MCP_SCRIPT = path.join(ROOT, 'scripts', 'handoff-ui-mcp.mjs');
+const CREATE_HANDOFF_SCRIPT = path.join(ROOT, 'scripts', 'create-handoff.mjs');
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ccg-test-'));
@@ -212,7 +219,7 @@ test('handoff-ui-mcp: zero-tool MCP protocol and target filter', () => {
   assert.deepEqual(lines[1].result.tools, []);
 });
 
-function loadClientSandbox({ editorText = '', sendClearsEditor = true, ls = null, store = null, handoffInfo = null } = {}) {
+function loadClientSandbox({ editorText = '', sendClearsEditor = true, ls = null, store = null, handoffInfo = null, fiberHooks = null } = {}) {
   const clientSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'handoff-ui-client.js'), 'utf8');
   const cid = '084b4f03-3d03-462f-a200-d28d97a372d5';
 
@@ -308,15 +315,18 @@ function loadClientSandbox({ editorText = '', sendClearsEditor = true, ls = null
   convView.setAttribute('data-cascade-id', cid);
   convView.setAttribute('data-active', 'true');
   convView.appendChild(box);
-  convView.__reactFiber$test = {
+  const convFiber = {
     memoizedProps: {
       cascadeId: cid,
       languageServerClient: ls,
       store,
       slashCommandItems: handoffInfo ? [{ title: 'handoff', info: handoffInfo }] : [],
     },
+    memoizedState: fiberHooks || null,
     return: null,
   };
+  convView.__reactFiber$test = convFiber;
+  box.__reactFiber$test = { memoizedProps: {}, return: convFiber };
 
   footer.closest = (sel) => (sel.includes('agent-input-box') ? box : sel.includes('conversation-view') ? convView : null);
   box.closest = (sel) => (sel.includes('conversation-view') ? convView : null);
@@ -499,4 +509,269 @@ test('handoff-ui-client: Scheme A uses native composer when empty and never send
   } finally {
     s4.cleanup();
   }
+});
+
+test('handoff-ui-client: sendHandoffInitialMessage uses live Fiber config, resolves model/aliases, and blocks unsafe configs', async () => {
+  const targetId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const liveFullConfig = {
+    $typeName: 'exa.cortex_pb.CascadeConfig',
+    plannerConfig: {
+      planModel: 1537, // Orchestrator (Neon) on currently viewed tab
+      supportsLatexRendering: true,
+      useAiCredits: true,
+      planExecuteConfig: { executionModel: 1532 },
+      toolConfig: { runCommand: { autoCommandConfig: { autoExecutionPolicy: 3 } } },
+    },
+    conversationHistoryConfig: {},
+    executorConfig: { useCoreDirect: true },
+  };
+  const liveHubSpec = {
+    $typeName: 'exa.cortex_pb.CustomAgentSpec',
+    config: {
+      case: 'builtinAgent',
+      value: {
+        agentType: {
+          case: 'defaultAgent',
+          value: { surface: 3, isGoogle: false, isInteractive: true, planExecute: true },
+        },
+        model: 0,
+      },
+    },
+  };
+  const fiberHooks = {
+    memoizedState: [{ resolveConfig: () => liveFullConfig, singleAgentPlanModel: 1537 }, []],
+    next: {
+      memoizedState: [{ customAgentSpec: liveHubSpec }, []],
+      next: null,
+    },
+  };
+
+  // 1. Happy path: modelId string -> numeric enum via listAvailableModels, strips stale orchestrator planExecuteConfig & planExecute
+  const rpcCalls = [];
+  const lsApp = {
+    listAvailableModels: async () => ({
+      models: [
+        { model: 1532, modelId: 'gemini-4-neon-high', displayName: 'Gemini Neon (High)' },
+        { model: 1558, modelId: 'gemini-helium-low', displayName: 'Gemini Helium (Low)' },
+      ],
+    }),
+    getCascadeTrajectory: async ({ cascadeId }) => {
+      if (cascadeId === targetId) {
+        return { trajectory: { metadata: { staticConfig: { config: { value: { model: 1530 } } } }, steps: [] } };
+      }
+      return { trajectory: { steps: [] } };
+    },
+    sendUserCascadeMessage: async (p) => { rpcCalls.push(p); },
+  };
+  const s1 = loadClientSandbox({ ls: lsApp, fiberHooks });
+  try {
+    const res = await s1.api.sendHandoffInitialMessage({
+      targetCascadeId: targetId,
+      sourceCascadeId: s1.cid,
+      text: 'Read handoff and continue.',
+      model: 'gemini-helium-low',
+      modelResolvedBy: 'transcript',
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.method, 'cdp-host-rpc');
+    assert.equal(res.planModel, 1558);
+    assert.equal(res.surface, 3);
+    assert.equal(rpcCalls.length, 1);
+    assert.equal(rpcCalls[0].cascadeId, targetId);
+    assert.equal(rpcCalls[0].cascadeConfig.plannerConfig.planModel, 1558);
+    assert.equal(rpcCalls[0].cascadeConfig.plannerConfig.planExecuteConfig, undefined);
+    assert.equal(rpcCalls[0].cascadeConfig.executorConfig.useCoreDirect, true);
+    assert.equal(rpcCalls[0].customAgentSpec.config.value.agentType.value.surface, 3);
+    assert.equal(rpcCalls[0].customAgentSpec.config.value.agentType.value.planExecute, false);
+
+    // 2. Tier alias ("flash") -> resolved via backend staticConfig.model (1530), never writes string "flash" into planModel
+    const resAlias = await s1.api.sendHandoffInitialMessage({
+      targetCascadeId: targetId,
+      sourceCascadeId: s1.cid,
+      text: 'Alias handoff.',
+      model: 'flash',
+      modelResolvedBy: 'comment',
+    });
+    assert.equal(resAlias.ok, true);
+    assert.equal(resAlias.planModel, 1530);
+    assert.equal(typeof rpcCalls[1].cascadeConfig.plannerConfig.planModel, 'number');
+  } finally {
+    s1.cleanup();
+  }
+
+  // 3. Guardrail: surface: 0 (UNSPECIFIED) MUST be rejected -> 0 RPC calls
+  const badSurfaceCalls = [];
+  const badSpec = {
+    $typeName: 'exa.cortex_pb.CustomAgentSpec',
+    config: {
+      case: 'builtinAgent',
+      value: { agentType: { case: 'defaultAgent', value: { surface: 0, isInteractive: true } } },
+    },
+  };
+  const badHooks = {
+    memoizedState: [{ resolveConfig: () => liveFullConfig }, []],
+    next: { memoizedState: [{ customAgentSpec: badSpec }, []], next: null },
+  };
+  const sBad = loadClientSandbox({
+    ls: { getCascadeTrajectory: async () => ({ trajectory: { steps: [] } }), sendUserCascadeMessage: async (p) => { badSurfaceCalls.push(p); } },
+    fiberHooks: badHooks,
+  });
+  try {
+    const res = await sBad.api.sendHandoffInitialMessage({
+      targetCascadeId: targetId,
+      sourceCascadeId: sBad.cid,
+      text: 'Should not send with surface 0',
+      model: '1558',
+      modelResolvedBy: 'cli',
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'missing-valid-agent-spec');
+    assert.equal(badSurfaceCalls.length, 0);
+  } finally {
+    sBad.cleanup();
+  }
+
+  // 4. Guardrail: unresolved explicit model override MUST abort cleanly -> 0 RPC calls
+  const unresCalls = [];
+  const sUnres = loadClientSandbox({
+    ls: {
+      listAvailableModels: async () => ({ models: [] }),
+      getCascadeTrajectory: async () => ({ trajectory: { steps: [] } }),
+      sendUserCascadeMessage: async (p) => { unresCalls.push(p); },
+    },
+    fiberHooks,
+  });
+  try {
+    const res = await sUnres.api.sendHandoffInitialMessage({
+      targetCascadeId: targetId,
+      sourceCascadeId: sUnres.cid,
+      text: 'Unknown model override',
+      model: 'nonexistent-tier-xyz',
+      modelResolvedBy: 'comment',
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'unresolved-model-override');
+    assert.equal(unresCalls.length, 0);
+  } finally {
+    sUnres.cleanup();
+  }
+});
+
+test('create-handoff: empty CreateConversation + CDP lossless dispatch and graceful degradation', async () => {
+  // 1. buildCreateRequestBody must omit `prompt` to avoid Turn 1 stripped prefix
+  const body = buildCreateRequestBody({
+    title: 'Test (Handoff)',
+    model: 'gemini-4-neon-high',
+    tags: ['handoff', 'demo'],
+    effectiveProjectId: 'proj-1',
+    environmentId: 'env-1',
+  });
+  assert.equal(body.prompt, undefined);
+  assert.equal(body.title, 'Test (Handoff)');
+  assert.equal(body.projectId, 'proj-1');
+  assert.equal(body.environmentId, 'env-1');
+
+  // 2. dispatchInitialMessageViaCdp prioritizes matching source target and never double-sends
+  const visitedWs = [];
+  const okRes = await dispatchInitialMessageViaCdp(
+    {
+      targetCascadeId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+      sourceCascadeId: '11111111-2222-4333-8444-555555555555',
+      text: 'Open handoff',
+      model: 'gemini-4-neon-high',
+      modelResolvedBy: 'transcript',
+    },
+    {
+      discoverEligibleTargets: async () => [
+        { url: 'http://127.0.0.1:14780/c/99999999-9999-4999-8999-999999999999', webSocketDebuggerUrl: 'ws://127.0.0.1:1/other' },
+        { url: 'http://127.0.0.1:14780/c/11111111-2222-4333-8444-555555555555', webSocketDebuggerUrl: 'ws://127.0.0.1:1/source' },
+      ],
+      cdpEval: async (wsUrl) => {
+        visitedWs.push(wsUrl);
+        return { ok: true, method: 'cdp-host-rpc', configSource: 'fiber-live', planModel: 1532, surface: 3 };
+      },
+    }
+  );
+  assert.equal(okRes.ok, true);
+  assert.deepEqual(visitedWs, ['ws://127.0.0.1:1/source']);
+
+  // 3. No reachable CDP targets -> clean non-throwing fallback descriptor
+  const noTargetRes = await dispatchInitialMessageViaCdp(
+    {
+      targetCascadeId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+      sourceCascadeId: '',
+      text: 'Open handoff',
+      model: 'pro',
+      modelResolvedBy: 'fallback',
+    },
+    { discoverEligibleTargets: async () => [], cdpEval: async () => { throw new Error('should not call'); } }
+  );
+  assert.equal(noTargetRes.ok, false);
+  assert.equal(noTargetRes.reason, 'no-cdp-target');
+
+  // 4. Standalone CDP expression works when window.__ccgHandoffUi is NOT injected
+  const standaloneSent = [];
+  const standaloneExpr = buildStandaloneCdpDispatchExpr({
+    targetCascadeId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+    sourceCascadeId: '11111111-2222-4333-8444-555555555555',
+    text: 'Standalone initial prompt',
+    model: 'gemini-4-neon-high',
+    modelResolvedBy: 'transcript',
+  });
+  const liveCfg = {
+    $typeName: 'exa.cortex_pb.CascadeConfig',
+    plannerConfig: { planModel: 1556, supportsLatexRendering: true },
+    executorConfig: { useCoreDirect: true },
+  };
+  const liveSpec = {
+    $typeName: 'exa.cortex_pb.CustomAgentSpec',
+    config: { case: 'builtinAgent', value: { agentType: { case: 'defaultAgent', value: { surface: 3, isInteractive: true } } } },
+  };
+  const fakeBox = {
+    __reactFiber$x: {
+      memoizedProps: {
+        languageServerClient: {
+          listAvailableModels: async () => ({ models: [{ model: 1532, modelId: 'gemini-4-neon-high', displayName: 'Gemini Neon (High)' }] }),
+          sendUserCascadeMessage: async (p) => { standaloneSent.push(p); },
+        },
+      },
+      memoizedState: {
+        memoizedState: [{ resolveConfig: () => liveCfg }, []],
+        next: { memoizedState: [{ customAgentSpec: liveSpec }, []], next: null },
+      },
+      return: null,
+    },
+  };
+  const standaloneSandbox = {
+    window: {},
+    document: {
+      querySelector: (sel) => (sel.includes('agent-input-box') ? fakeBox : null),
+      getElementById: () => null,
+    },
+  };
+  const standaloneResult = await vm.runInNewContext(standaloneExpr, standaloneSandbox);
+  assert.equal(standaloneResult.ok, true);
+  assert.equal(standaloneResult.method, 'cdp-standalone-rpc');
+  assert.equal(standaloneResult.planModel, 1532);
+  assert.equal(standaloneSent.length, 1);
+  assert.equal(standaloneSent[0].cascadeConfig.plannerConfig.planModel, 1532);
+
+  // 5. CLI --dry-run smoke test confirms CreateConversation payload omits prompt
+  const dryRes = spawnSync(
+    process.execPath,
+    [CREATE_HANDOFF_SCRIPT, '--dry-run', '--title', 'Dry Test', '--model', 'gemini-4-neon-high', '--prompt', 'Start here'],
+    { encoding: 'utf8', timeout: 5000 }
+  );
+  assert.equal(dryRes.status, 0, dryRes.stderr);
+  const dryJson = JSON.parse(dryRes.stdout);
+  assert.equal(dryJson.launchStrategy, 'empty-create-plus-cdp-rpc');
+  assert.equal(dryJson.requestBody.prompt, undefined);
+  assert.equal(dryJson.initialPrompt, 'Start here');
+
+  // 6. parsePortFile sanity check
+  withTempDir((dir) => {
+    const pf = path.join(dir, 'DevToolsActivePort');
+    fs.writeFileSync(pf, '14763\n/devtools/browser/abc\n', 'utf8');
+    assert.deepEqual(parsePortFile(pf), { port: 14763, browserWsPath: '/devtools/browser/abc' });
+  });
 });
