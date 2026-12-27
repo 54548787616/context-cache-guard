@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
@@ -209,4 +210,293 @@ test('handoff-ui-mcp: zero-tool MCP protocol and target filter', () => {
   const lines = res.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(l));
   assert.equal(lines.length, 2);
   assert.deepEqual(lines[1].result.tools, []);
+});
+
+function loadClientSandbox({ editorText = '', sendClearsEditor = true, ls = null, store = null, handoffInfo = null } = {}) {
+  const clientSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'handoff-ui-client.js'), 'utf8');
+  const cid = '084b4f03-3d03-462f-a200-d28d97a372d5';
+
+  class FakeEl {
+    constructor(tag) {
+      this.tagName = String(tag || 'DIV').toUpperCase();
+      this.children = [];
+      this.parentElement = null;
+      this.parentNode = null;
+      this.style = {};
+      this.attrs = new Map();
+      this.listeners = new Map();
+      this.classList = { contains: () => false, add: () => {}, remove: () => {} };
+      this.textContent = '';
+      this.id = '';
+      this.className = '';
+      this.disabled = false;
+      this.isConnected = false;
+    }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'id') this.id = String(v); }
+    getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
+    removeAttribute(k) { this.attrs.delete(k); }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    removeEventListener(type, fn) {
+      const arr = this.listeners.get(type);
+      if (arr) this.listeners.set(type, arr.filter((f) => f !== fn));
+    }
+    dispatchEvent(ev) {
+      for (const fn of this.listeners.get(ev?.type) || []) fn(ev);
+      return true;
+    }
+    append(...nodes) { for (const n of nodes) this.appendChild(n); }
+    appendChild(node) {
+      node.parentElement = this;
+      node.parentNode = this;
+      node.isConnected = true;
+      this.children.push(node);
+      return node;
+    }
+    insertBefore(node, ref) {
+      node.parentElement = this;
+      node.parentNode = this;
+      node.isConnected = true;
+      const idx = this.children.indexOf(ref);
+      if (idx >= 0) this.children.splice(idx, 0, node);
+      else this.children.push(node);
+      return node;
+    }
+    remove() {
+      this.isConnected = false;
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+        this.parentElement = null;
+        this.parentNode = null;
+      }
+    }
+    contains(n) { return n === this || this.children.some((c) => c.contains?.(n)); }
+    attachShadow() {
+      const s = new FakeEl('#shadow');
+      this.shadowRoot = s;
+      return s;
+    }
+    getBoundingClientRect() { return { x: 100, y: 100, left: 100, top: 100, right: 200, bottom: 130, width: 100, height: 30 }; }
+    closest() { return null; }
+    querySelector() { return null; }
+    querySelectorAll() { return []; }
+    focus() {}
+    click() { this.dispatchEvent({ type: 'click', stopPropagation: () => {}, preventDefault: () => {} }); }
+  }
+
+  let sendClicked = 0;
+  const editor = new FakeEl('TEXTAREA');
+  editor.value = editorText;
+  const sendBtn = new FakeEl('BUTTON');
+  sendBtn.addEventListener('click', () => {
+    sendClicked += 1;
+    if (sendClearsEditor) editor.value = '';
+  });
+  const footer = new FakeEl('DIV');
+  const box = new FakeEl('DIV');
+  box.appendChild(editor);
+  box.appendChild(sendBtn);
+  box.appendChild(footer);
+  box.querySelector = (sel) => {
+    if (sel.includes('textarea')) return editor;
+    if (sel.includes('input-send-button')) return sendBtn;
+    return null;
+  };
+  const convView = new FakeEl('DIV');
+  convView.setAttribute('data-cascade-id', cid);
+  convView.setAttribute('data-active', 'true');
+  convView.appendChild(box);
+  convView.__reactFiber$test = {
+    memoizedProps: {
+      cascadeId: cid,
+      languageServerClient: ls,
+      store,
+      slashCommandItems: handoffInfo ? [{ title: 'handoff', info: handoffInfo }] : [],
+    },
+    return: null,
+  };
+
+  footer.closest = (sel) => (sel.includes('agent-input-box') ? box : sel.includes('conversation-view') ? convView : null);
+  box.closest = (sel) => (sel.includes('conversation-view') ? convView : null);
+
+  const docEl = new FakeEl('HTML');
+  const body = new FakeEl('BODY');
+  docEl.appendChild(body);
+  body.appendChild(convView);
+
+  const doc = {
+    documentElement: docEl,
+    body,
+    createElement: (t) => new FakeEl(t),
+    createElementNS: (_ns, t) => new FakeEl(t),
+    getElementById: (id) => (id === 'root' ? convView : null),
+    querySelector: (sel) => {
+      if (sel.includes('conversation-view')) return convView;
+      if (sel.includes('agent-input-box') && sel.includes('textarea')) return editor;
+      if (sel.includes('agent-input-box')) return box;
+      if (sel.includes('input-send-button')) return sendBtn;
+      return null;
+    },
+    querySelectorAll: (sel) => {
+      if (sel.includes('input-footer')) return [footer];
+      return [];
+    },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    execCommand: () => false,
+  };
+
+  class FakeMutationObserver {
+    observe() {}
+    disconnect() {}
+  }
+
+  const sandbox = {
+    document: doc,
+    location: { pathname: `/c/${cid}` },
+    innerWidth: 1280,
+    innerHeight: 800,
+    MutationObserver: FakeMutationObserver,
+    Event: class { constructor(type) { this.type = type; } },
+    InputEvent: class { constructor(type) { this.type = type; } },
+    KeyboardEvent: class { constructor(type, init) { this.type = type; Object.assign(this, init); } },
+    getComputedStyle: () => ({ display: 'flex', visibility: 'visible', opacity: '1', backgroundColor: 'rgb(255, 255, 255)' }),
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    requestAnimationFrame: (fn) => setTimeout(fn, 0),
+    cancelAnimationFrame: clearTimeout,
+    __ccgHandoffInjectOwner: 'test-owner',
+    __ccgHandoffInjectRev: 'test-rev',
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(clientSrc, sandbox);
+  return {
+    api: sandbox.__ccgHandoffUi,
+    cid,
+    editor,
+    getSendClicks: () => sendClicked,
+    cleanup: () => sandbox.__ccgHandoffUi?.dispose?.(true),
+  };
+}
+
+test('handoff-ui-client: Scheme A uses native composer when empty and never sends bare cascadeConfig', async () => {
+  const clientSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'handoff-ui-client.js'), 'utf8');
+  assert.doesNotMatch(clientSrc, /plannerConfig:\s*\{\s*planModel:\s*modelValue\s*\}\s*,\s*conversationHistoryConfig/);
+
+  // 1. Empty composer -> native composer submit, 0 RPC calls
+  let rpcCalls = [];
+  const ls1 = {
+    sendUserCascadeMessage: async (p) => { rpcCalls.push(p); },
+  };
+  const s1 = loadClientSandbox({ editorText: '', sendClearsEditor: true, ls: ls1 });
+  try {
+    const res = await s1.api.executeHandoff();
+    assert.equal(res.ok, true);
+    assert.equal(res.method, 'composer-click');
+    assert.equal(s1.getSendClicks(), 1);
+    assert.equal(rpcCalls.length, 0);
+  } finally {
+    s1.cleanup();
+  }
+
+  // 2. Draft present + full userConfig from getCascadeTrajectorySteps -> preserves full config & draft
+  rpcCalls = [];
+  const fullConfig = {
+    plannerConfig: {
+      planModel: 1532,
+      conversational: { agenticMode: true },
+      experimentalConfig: { flags: ['auto_run_safety_gate'] },
+    },
+    checkpointConfig: { enabled: true },
+    conversationHistoryConfig: {},
+  };
+  const fullAgentSpec = { agentMode: 3 };
+  const ls2 = {
+    getCascadeTrajectorySteps: async () => ({
+      steps: [
+        { status: 'DONE', step: { case: 'userInput', value: { userConfig: fullConfig, userAgentSpec: fullAgentSpec } } },
+      ],
+    }),
+    sendUserCascadeMessage: async (p) => { rpcCalls.push(p); },
+  };
+  const store2 = {
+    getState: () => ({
+      modelSelection: { byConversation: { '084b4f03-3d03-462f-a200-d28d97a372d5': { model: 1532 } } },
+      trajectorySummaries: { summaries: { '084b4f03-3d03-462f-a200-d28d97a372d5': { stepCount: 60, lastUserInputStepIndex: 58 } } },
+    }),
+    dispatch: () => {},
+  };
+  const s2 = loadClientSandbox({
+    editorText: 'my unsent draft',
+    ls: ls2,
+    store: store2,
+    handoffInfo: { name: 'handoff', type: 2 },
+  });
+  try {
+    const res = await s2.api.executeHandoff();
+    assert.equal(res.ok, true);
+    assert.equal(res.method, 'rpc-preserved-slash');
+    assert.equal(res.configSource, 'ls-steps');
+    assert.equal(s2.editor.value, 'my unsent draft');
+    assert.equal(rpcCalls.length, 1);
+    assert.deepEqual(rpcCalls[0].cascadeConfig, fullConfig);
+    assert.deepEqual(rpcCalls[0].customAgentSpec, fullAgentSpec);
+  } finally {
+    s2.cleanup();
+  }
+
+  // 3. Draft present + passive tap captured full host config -> reuses captured config losslessly
+  rpcCalls = [];
+  const ls3 = {
+    sendUserCascadeMessage: async (p) => { rpcCalls.push(p); },
+  };
+  const s3 = loadClientSandbox({ editorText: 'keep draft', ls: ls3, store: store2 });
+  try {
+    // Simulate a prior normal host send that passes through the passive tap
+    await ls3.sendUserCascadeMessage({
+      cascadeId: s3.cid,
+      items: [{ chunk: { case: 'text', value: 'hello' } }],
+      cascadeConfig: fullConfig,
+      customAgentSpec: fullAgentSpec,
+    });
+    assert.equal(rpcCalls.length, 1);
+
+    const res = await s3.api.executeHandoff();
+    assert.equal(res.ok, true);
+    assert.equal(res.configSource, 'captured-send');
+    assert.equal(rpcCalls.length, 2);
+    assert.deepEqual(rpcCalls[1].cascadeConfig, fullConfig);
+    assert.deepEqual(rpcCalls[1].customAgentSpec, fullAgentSpec);
+    assert.equal(s3.editor.value, 'keep draft');
+  } finally {
+    s3.cleanup();
+  }
+
+  // 4. Draft present + ONLY bare config available -> MUST ABORT (never destroy Prompt Cache)
+  rpcCalls = [];
+  const ls4 = {
+    getCascadeTrajectorySteps: async () => ({
+      steps: [
+        { status: 'DONE', userInput: { userConfig: { plannerConfig: { planModel: 1532 }, conversationHistoryConfig: {} } } },
+      ],
+    }),
+    sendUserCascadeMessage: async (p) => { rpcCalls.push(p); },
+  };
+  const s4 = loadClientSandbox({ editorText: 'draft without config', ls: ls4, store: store2 });
+  try {
+    assert.equal(s4.api._internal.isCompleteCascadeConfig({ plannerConfig: { planModel: 1532 }, conversationHistoryConfig: {} }), false);
+    assert.equal(s4.api._internal.isCompleteCascadeConfig(fullConfig), true);
+    const res = await s4.api.executeHandoff();
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'no-preserved-config-with-draft');
+    assert.equal(rpcCalls.length, 0);
+    assert.equal(s4.editor.value, 'draft without config');
+  } finally {
+    s4.cleanup();
+  }
 });

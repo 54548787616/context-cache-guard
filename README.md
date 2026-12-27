@@ -30,7 +30,7 @@
 | `hooks.json` | 挂载 `PreInvocation` 与 `PostInvocation` 监控 Hook |
 | `mcp_config.json` | 注册零工具 MCP Stdio 保活入口（`tools/list: []`，0 Token 开销），随插件启停自动挂载/卸载对话栏 `Handoff` 按钮 |
 | `scripts/handoff-ui-mcp.mjs` | 零依赖 Node.js 24 ESM 轻量 MCP 保活与 CDP 注入器（自动识别 `DevToolsActivePort` 并校验 `/json/version` 身份，排除一次性 `agy -p` CLI，支持基于 `mtime` + SHA-256 的前端脚本热加载） |
-| `scripts/handoff-ui-client.js` | 注入宿主对话栏的前端脚本（Open Shadow DOM 样式隔离）：停靠在 `5h` 额度条左侧，点击于点击处弹出顶层 Portal 确认框，确认后经 `sendUserCascadeMessage` 触发当前会话原生 `/handoff`（不破坏草稿，兜底空输入框提交） |
+| `scripts/handoff-ui-client.js` | 注入宿主对话栏的前端脚本（Open Shadow DOM 样式隔离）：停靠在 `5h` 额度条左侧，点击于点击处弹出顶层 Portal 确认框；空输入框优先走原生 Composer 提交，有草稿时经无损继承 `userConfig` + `userAgentSpec` 的 RPC 触发 `/handoff`，严禁发送残缺 `cascadeConfig` 破坏 Prompt Cache |
 | `scripts/lib/transcript.mjs` | 公共零依赖轨迹读取与解析模块（支持 `256 KB → 1 MB` 按需扩扫、双层转义参数解包、主模型与水位基线识别） |
 | `scripts/context-monitor.mjs` | Node.js 24 原生 ESM 无状态监控与状态查询脚本（`PreInvocation` 在 `invocationNum > 0` 零 I/O 快路径短路；`PostInvocation` 自动扩扫防大步截断假边沿重触发；支持 `--status` 只读查看当前会话水位、命中率与阈值余量） |
 | `scripts/create-handoff.mjs` | `/handoff` 无参固定命令建窗脚本（优先定位本轮写入的 `HANDOFF-*.md`，跨轮次历史写入限制 10 分钟新鲜度，`HANDOFF_DIR` 默认 `~/.gemini/handoff` 兜底限制 120 秒窗口；通过 `GetConversation` 继承 `projectId`/`environmentId`/`conversationGroupId` 并附带 `slug` 标签，使一次 `Always allow` 跨所有项目永久生效） |
@@ -41,7 +41,7 @@
 - **位置与隔离**：挂载于 `.agy-composer-footer` 中可见 `5h` 额度条左侧（自动兼容 `#ag-prism-pulse-bar` 与 `#ag-usage-monitor-capsule[data-dock="composer"]`；未检测到额度条时回退到右侧控件组之前）。按钮与弹窗均使用 Open Shadow DOM，跟随宿主浅色/深色主题自动切换，不复用 `data-ag-overlay-host="1"`，避免与相邻插件冲突。
 - **主题自适应**：按钮、毛玻璃确认框与状态 Toast 会直接继承 `:root` 上的 `--ag-prism-*` 主题变量（安装 `obsidian-prism` 时无缝融入冰晶主题），未安装时自动回退为内置浅色/深色配色。
 - **点击确认**：点击 `Handoff` 后在点击位置上方（顶部空间不足时自动翻转至下方，且完整避让按钮本体）弹出顶层 `document.body` Portal 确认框（含 `取消` / `确认交接`；若会话正在运行会提示“将在本轮结束后执行”）。按 `Escape` 或点击外部即可关闭。
-- **执行链路**：确认后优先通过 React Fiber 的 `sendUserCascadeMessage` 发送当前会话原生 `handoff` 斜杠命令（保留当前模型且不改动输入框草稿）；若不可用则回退为向空输入框填入 `/handoff` 并提交（有草稿时仅提示警告不覆盖）。
+- **零缓存损耗执行链路**：确认后优先在空输入框下走**原生 Composer 提交**（由宿主前端自身构造 100% 完整的 `cascadeConfig`、`customAgentSpec` 与全部实验开关，永不随宿主版本漂移）；若输入框已有未发送草稿（或会话运行中无法走输入框提交），则经 React Fiber 从最近一轮 `USER_INPUT`（`getCascadeTrajectorySteps`）或只读捕获的宿主发送载荷中**原样继承完整 `userConfig` + `userAgentSpec`** 再发 RPC，不覆盖草稿；若无法取得完整会话配置则中止并提示，**严禁下发仅含 `planModel` 的残缺 `cascadeConfig` 导致 Prompt Cache 归零**。
 - **无侵入、热加载与零开销**：通过 `mcp_config.json` 注册空工具列表（`tools/list: []`）保活，不修改 `app.asar`、不写入临时或缓存文件；修改 `scripts/handoff-ui-client.js` 后，MCP 守护进程会通过 `mtime` / `size` 变化检测与 SHA-256 `rev` 自动在下一轮轮询（3s）热更新前端脚本，无需重启宿主；禁用插件或退出应用时自动卸载按钮。
 
 ## 监控逻辑与零缓存破坏设计

@@ -6,9 +6,14 @@
  *   `#ag-usage-monitor-capsule[data-dock="composer"]`), falling back before the footer right group.
  * - Click pops a compact confirmation button right at the click coordinates inside a top-level
  *   `document.body` portal so no ancestor `overflow: hidden` can clip it.
- * - Confirm triggers `/handoff` in the active conversation via React Fiber
- *   `sendUserCascadeMessage` (native `handoff` slash command item, preserving current model and
- *   leaving composer drafts untouched), with safe empty-composer UI fallback.
+ * - Confirm triggers `/handoff` in the active conversation without disrupting Prompt Cache:
+ *   1) When the composer is empty, prefers native Composer submission so Antigravity constructs
+ *      the exact full `cascadeConfig` & `customAgentSpec` natively (zero protocol drift).
+ *   2) When the composer has an unsent draft (or native submit is unavailable while running),
+ *      clones the full `userConfig` + `userAgentSpec` from the latest `USER_INPUT` step (or
+ *      passively captured host `sendUserCascadeMessage` payload) and sends via Fiber RPC.
+ *   3) Hard safety guard: NEVER sends a stripped `{ plannerConfig: { planModel } }` payload
+ *      that would wipe session config and invalidate Prompt Cache.
  */
 (function (root) {
   'use strict';
@@ -563,6 +568,16 @@
     return host.isConnected;
   }
 
+  function warmPassiveTap() {
+    if (disposed) return;
+    const cid = getActiveCascadeId();
+    if (!cid) return;
+    safe(() => {
+      const svcs = findHostServices(cid);
+      if (svcs?.ls) ensureSendTap(svcs.ls);
+    });
+  }
+
   function scheduleSync() {
     if (disposed || syncRaf) return;
     syncRaf = G.requestAnimationFrame(() => {
@@ -697,9 +712,147 @@
     return Boolean(cancelBtn && isVisible(cancelBtn) && !cancelBtn.disabled);
   }
 
-  function buildPayload(cascadeId, services, useTextFallback = false) {
-    const modelValue = services?.modelValue;
+  const MAX_CAPTURED_CONFIGS = 32;
+  const capturedConfigs = new Map();
+  const patchedSendTargets = new Map();
+
+  function isCompleteCascadeConfig(cfg) {
+    if (!cfg || typeof cfg !== 'object') return false;
+    const planner = cfg.plannerConfig;
+    if (!planner || typeof planner !== 'object') return false;
+    if (cfg.checkpointConfig && typeof cfg.checkpointConfig === 'object') return true;
+    for (const k of Object.keys(planner)) {
+      if (k === 'planModel') continue;
+      const v = planner[k];
+      if (v !== undefined && v !== null) return true;
+    }
+    return false;
+  }
+
+  function rememberCapturedConfig(cascadeId, cascadeConfig, customAgentSpec) {
+    const key = String(cascadeId || '').trim().toLowerCase();
+    if (!key || !isCompleteCascadeConfig(cascadeConfig)) return;
+    if (capturedConfigs.has(key)) capturedConfigs.delete(key);
+    capturedConfigs.set(key, {
+      cascadeConfig,
+      customAgentSpec: customAgentSpec && typeof customAgentSpec === 'object' ? customAgentSpec : null,
+      capturedAt: Date.now(),
+    });
+    while (capturedConfigs.size > MAX_CAPTURED_CONFIGS) {
+      const oldest = capturedConfigs.keys().next().value;
+      if (oldest === undefined) break;
+      capturedConfigs.delete(oldest);
+    }
+  }
+
+  function ensureSendTap(ls) {
+    if (!ls || typeof ls !== 'object' || typeof ls.sendUserCascadeMessage !== 'function') return;
+    if (patchedSendTargets.has(ls)) return;
+    const orig = ls.sendUserCascadeMessage;
+    const wrapper = function ccgPassiveSendTap(...args) {
+      safe(() => {
+        const req = args[0];
+        const cid = typeof req?.cascadeId === 'string' ? req.cascadeId.trim().toLowerCase() : '';
+        if (cid && isCompleteCascadeConfig(req?.cascadeConfig)) {
+          rememberCapturedConfig(cid, req.cascadeConfig, req.customAgentSpec ?? null);
+        }
+      });
+      return orig.apply(this, args);
+    };
+    try {
+      ls.sendUserCascadeMessage = wrapper;
+      patchedSendTargets.set(ls, { orig, wrapper });
+    } catch {}
+  }
+
+  function restoreSendTaps() {
+    for (const [target, rec] of patchedSendTargets.entries()) {
+      try {
+        if (target && target.sendUserCascadeMessage === rec.wrapper) {
+          target.sendUserCascadeMessage = rec.orig;
+        }
+      } catch {}
+    }
+    patchedSendTargets.clear();
+  }
+
+  function extractUserInputFromStep(st) {
+    if (!st || typeof st !== 'object') return null;
+    const statusStr = String(st.status ?? '').toUpperCase();
+    if (statusStr.includes('REVERTED') || st.status === 6) return null;
+    let ui = null;
+    if (st.step && typeof st.step === 'object' && st.step.case === 'userInput' && st.step.value) {
+      ui = st.step.value;
+    } else if (st.userInput && typeof st.userInput === 'object') {
+      ui = st.userInput;
+    }
+    if (!ui || typeof ui !== 'object') return null;
+    const userConfig = ui.userConfig || ui.lastUserConfig || null;
+    const userAgentSpec = ui.userAgentSpec && typeof ui.userAgentSpec === 'object' ? ui.userAgentSpec : null;
+    return { userConfig, userAgentSpec };
+  }
+
+  async function resolvePreservedConfig(cascadeId, services) {
+    const cidKey = String(cascadeId || '').trim().toLowerCase();
+    if (!cidKey) return null;
+
+    // 1. Prefer authoritative last USER_INPUT config from Language Server trajectory steps.
+    if (typeof services?.ls?.getCascadeTrajectorySteps === 'function') {
+      try {
+        const summary = safe(() => services?.store?.getState?.()?.trajectorySummaries?.summaries?.[cascadeId]
+          || services?.store?.getState?.()?.trajectorySummaries?.summaries?.[cidKey]);
+        const stepCount = Math.max(0, Number(summary?.stepCount || 0));
+        const rawLastUi = Number(summary?.lastUserInputStepIndex);
+        const stepOffset = Number.isFinite(rawLastUi) && rawLastUi >= 0
+          ? Math.floor(rawLastUi)
+          : Math.max(0, stepCount - 30);
+        const res = await Promise.race([
+          services.ls.getCascadeTrajectorySteps({ cascadeId, stepOffset }),
+          new Promise((_, rej) => G.setTimeout(() => rej(new Error('steps-timeout')), 3000)),
+        ]);
+        const steps = Array.isArray(res?.steps) ? res.steps : [];
+        for (let i = steps.length - 1; i >= 0; i -= 1) {
+          const extracted = extractUserInputFromStep(steps[i]);
+          if (extracted && isCompleteCascadeConfig(extracted.userConfig)) {
+            rememberCapturedConfig(cidKey, extracted.userConfig, extracted.userAgentSpec);
+            return {
+              cascadeConfig: extracted.userConfig,
+              customAgentSpec: extracted.userAgentSpec,
+              source: 'ls-steps',
+            };
+          }
+        }
+      } catch {}
+    }
+
+    // 2. Fallback to passively captured complete host config from recent normal send in this session.
+    const cached = capturedConfigs.get(cidKey);
+    if (cached && isCompleteCascadeConfig(cached.cascadeConfig)) {
+      return {
+        cascadeConfig: cached.cascadeConfig,
+        customAgentSpec: cached.customAgentSpec,
+        source: 'captured-send',
+      };
+    }
+    return null;
+  }
+
+  function cloneConfigWithModelIfChanged(cascadeConfig, modelValue) {
     const hasModel = modelValue !== undefined && modelValue !== null && modelValue !== '';
+    if (!hasModel) return cascadeConfig;
+    const prevModel = cascadeConfig?.plannerConfig?.planModel;
+    if (prevModel === modelValue) return cascadeConfig;
+    return {
+      ...cascadeConfig,
+      plannerConfig: {
+        ...cascadeConfig.plannerConfig,
+        planModel: modelValue,
+      },
+    };
+  }
+
+  function buildPreservedPayload(cascadeId, services, preserved, useTextFallback = false) {
+    if (!preserved || !isCompleteCascadeConfig(preserved.cascadeConfig)) return null;
     const items = (!useTextFallback && services?.handoffInfo)
       ? [{
           chunk: {
@@ -716,25 +869,71 @@
           },
         }]
       : [{ chunk: { case: 'text', value: '/handoff' } }];
-    return {
+    const payload = {
       cascadeId,
       items,
       media: [],
-      cascadeConfig: hasModel
-        ? { plannerConfig: { planModel: modelValue }, conversationHistoryConfig: {} }
-        : { plannerConfig: {}, conversationHistoryConfig: {} },
+      cascadeConfig: cloneConfigWithModelIfChanged(preserved.cascadeConfig, services?.modelValue),
       deliveryStrategy: 1,
     };
+    if (preserved.customAgentSpec && typeof preserved.customAgentSpec === 'object') {
+      payload.customAgentSpec = preserved.customAgentSpec;
+    }
+    return payload;
   }
 
-  async function runComposerFallback() {
+  function readEditorText(ed) {
+    if (!ed) return '';
+    return String(typeof ed.value === 'string' ? ed.value : ed.textContent || '').replace(/\u200B/g, '').trim();
+  }
+
+  function inspectComposer() {
     const box = host.closest?.(BOX_SEL) || doc.querySelector(BOX_SEL);
     const ed = box?.querySelector?.(EDITOR_SEL) || doc.querySelector(`${BOX_SEL} ${EDITOR_SEL}`);
-    if (!ed || isExcludedComposer(ed)) return { ok: false, reason: 'no-composer' };
-    const existing = String(typeof ed.value === 'string' ? ed.value : ed.textContent || '').replace(/\u200B/g, '').trim();
-    if (existing) return { ok: false, reason: 'draft-not-empty' };
+    if (!ed || isExcludedComposer(ed)) {
+      return { available: false, box: null, ed: null, existing: '', hasDraft: false };
+    }
+    const existing = readEditorText(ed);
+    return { available: true, box, ed, existing, hasDraft: Boolean(existing) };
+  }
+
+  function clearInsertedHandoffText(ed) {
+    if (!ed) return;
+    safe(() => {
+      if (typeof ed.value === 'string') {
+        ed.value = '';
+        ed.dispatchEvent(new Event('input', { bubbles: true }));
+        return;
+      }
+      if (ed.__lexicalEditor?._commands && typeof ed.__lexicalEditor.dispatchCommand === 'function') {
+        let clearCmd = null;
+        for (const c of ed.__lexicalEditor._commands.keys()) {
+          if (c?.type === 'CLEAR_EDITOR_COMMAND') { clearCmd = c; break; }
+        }
+        if (clearCmd) {
+          const exec = () => { ed.__lexicalEditor.dispatchCommand(clearCmd, undefined); };
+          if (typeof ed.__lexicalEditor.update === 'function') ed.__lexicalEditor.update(exec, { discrete: true });
+          else exec();
+          return;
+        }
+      }
+      ed.focus?.();
+      doc.execCommand?.('selectAll', false);
+      doc.execCommand?.('delete', false);
+    });
+  }
+
+  async function submitViaComposer(compInfo) {
+    const info = compInfo || inspectComposer();
+    if (!info.available || !info.ed) return { ok: false, reason: 'no-composer' };
+    if (info.hasDraft) return { ok: false, reason: 'draft-not-empty' };
+
+    const { box, ed } = info;
+    const wait = (ms) => new Promise((r) => G.setTimeout(r, ms));
 
     safe(() => ed.focus?.());
+    await wait(20);
+
     let written = false;
     if (typeof ed.value === 'string') {
       ed.value = '/handoff';
@@ -760,29 +959,53 @@
       ed.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertReplacementText', data: '/handoff' }));
     }
 
-    // Try selecting the slash menu option if it appears.
-    const wait = (ms) => new Promise((r) => G.setTimeout(r, ms));
+    // Select the native slash-command menu item so Antigravity attaches the native /handoff command.
     for (let i = 0; i < 8; i += 1) {
       await wait(45);
       const opts = [...doc.querySelectorAll(SLASH_OPT_SEL)];
-      const match = opts.find((o) => {
-        const lbl = o.querySelector('[data-testid="menu-option-label"]')?.textContent || o.textContent || '';
-        return /\bhandoff\b/i.test(lbl);
+      let match = opts.find((o) => {
+        const lbl = (o.querySelector('[data-testid="menu-option-label"]')?.textContent || o.textContent || '').trim();
+        return /^\/?handoff$/i.test(lbl);
       });
+      if (!match) {
+        match = opts.find((o) => {
+          const lbl = o.querySelector('[data-testid="menu-option-label"]')?.textContent || o.textContent || '';
+          return /\bhandoff\b/i.test(lbl);
+        });
+      }
       if (match) {
         safe(() => (match.querySelector('[data-testid="menu-option-label"]') || match).click());
-        await wait(60);
+        await wait(80);
         break;
       }
     }
 
-    const sendBtn = (box || doc).querySelector(SEND_SEL);
-    if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true') {
-      safe(() => sendBtn.click());
-      return { ok: true, method: 'composer-click' };
+    let sendBtn = null;
+    for (let i = 0; i < 4; i += 1) {
+      const cand = (box || doc).querySelector(SEND_SEL);
+      if (cand && !cand.disabled && cand.getAttribute('aria-disabled') !== 'true') {
+        sendBtn = cand;
+        break;
+      }
+      await wait(40);
     }
-    ed.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
-    return { ok: true, method: 'composer-enter' };
+
+    let method = 'composer-enter';
+    if (sendBtn) {
+      safe(() => sendBtn.click());
+      method = 'composer-click';
+    } else {
+      ed.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+    }
+
+    // Verify submission actually cleared the editor; otherwise clean up so we can safely fall back.
+    await wait(90);
+    const after = readEditorText(ed);
+    if (!after || !/^\/?handoff$/i.test(after)) {
+      return { ok: true, method };
+    }
+    clearInsertedHandoffText(ed);
+    return { ok: false, reason: 'composer-not-submitted' };
   }
 
   async function executeHandoff() {
@@ -796,34 +1019,61 @@
         return { ok: false, reason: 'no-cid' };
       }
 
-      const services = findHostServices(cascadeId);
-      if (services?.ls && typeof services.ls.sendUserCascadeMessage === 'function') {
-        const primaryPayload = buildPayload(cascadeId, services, false);
-        try {
-          await services.ls.sendUserCascadeMessage(primaryPayload);
+      const compInfo = inspectComposer();
+
+      // Scheme A primary path: empty composer -> native Composer submit (100% lossless cascadeConfig).
+      if (compInfo.available && !compInfo.hasDraft) {
+        const compRes = await submitViaComposer(compInfo);
+        if (compRes.ok) {
           showToast('已触发 /handoff 交接', 'ok');
-          return { ok: true, method: services.handoffInfo ? 'rpc-slash' : 'rpc-text', cascadeId };
-        } catch (err) {
-          const code = err?.code ?? err?.rawCode;
-          if (services.handoffInfo && (code === 3 || code === 'invalid_argument' || /invalid/i.test(String(err?.message || '')))) {
-            await services.ls.sendUserCascadeMessage(buildPayload(cascadeId, services, true));
-            showToast('已触发 /handoff 交接', 'ok');
-            return { ok: true, method: 'rpc-text-fallback', cascadeId };
-          }
-          throw err;
+          return { ok: true, method: compRes.method, cascadeId };
         }
       }
 
-      // Fiber RPC unavailable: fall back to empty composer UI submit.
-      const fb = await runComposerFallback();
-      if (fb.ok) {
-        showToast('已触发 /handoff 交接', 'ok');
-      } else if (fb.reason === 'draft-not-empty') {
-        showToast('输入框有草稿，请先发送或清空后再点交接', 'warn', 3200);
-      } else {
-        showToast('未找到可用的对话输入框', 'err');
+      // Secondary path (draft present or native submit unavailable): lossless RPC with full preserved config.
+      const services = findHostServices(cascadeId);
+      if (services?.ls) ensureSendTap(services.ls);
+
+      if (services?.ls && typeof services.ls.sendUserCascadeMessage === 'function') {
+        const preserved = await resolvePreservedConfig(cascadeId, services);
+        const primaryPayload = buildPreservedPayload(cascadeId, services, preserved, false);
+        if (primaryPayload) {
+          try {
+            await services.ls.sendUserCascadeMessage(primaryPayload);
+            showToast('已触发 /handoff 交接', 'ok');
+            return {
+              ok: true,
+              method: services.handoffInfo ? 'rpc-preserved-slash' : 'rpc-preserved-text',
+              configSource: preserved.source,
+              cascadeId,
+            };
+          } catch (err) {
+            const code = err?.code ?? err?.rawCode;
+            if (services.handoffInfo && (code === 3 || code === 'invalid_argument' || /invalid/i.test(String(err?.message || '')))) {
+              const fallbackPayload = buildPreservedPayload(cascadeId, services, preserved, true);
+              if (fallbackPayload) {
+                await services.ls.sendUserCascadeMessage(fallbackPayload);
+                showToast('已触发 /handoff 交接', 'ok');
+                return {
+                  ok: true,
+                  method: 'rpc-preserved-text-fallback',
+                  configSource: preserved.source,
+                  cascadeId,
+                };
+              }
+            }
+            throw err;
+          }
+        }
       }
-      return fb;
+
+      // Hard safety guard: NEVER send a stripped cascadeConfig that would wipe Prompt Cache.
+      if (compInfo.hasDraft) {
+        showToast('输入框有草稿且未获取到完整会话配置，为防缓存失效请清空草稿后重试或手动输入 /handoff', 'warn', 4200);
+        return { ok: false, reason: 'no-preserved-config-with-draft', cascadeId };
+      }
+      showToast('未获取到完整会话配置，为防缓存失效已中止；请在输入框输入 /handoff', 'warn', 4200);
+      return { ok: false, reason: 'no-preserved-config', cascadeId };
     } catch (err) {
       showToast(`Handoff 触发失败：${String(err?.message || err).slice(0, 80)}`, 'err', 3600);
       return { ok: false, reason: 'error', error: String(err?.message || err) };
@@ -870,6 +1120,7 @@
 
     const cid = getActiveCascadeId();
     const services = cid ? findHostServices(cid) : null;
+    if (services?.ls) ensureSendTap(services.ls);
     const running = cid ? isConversationRunning(services, cid) : false;
 
     const pop = doc.createElement('div');
@@ -916,8 +1167,8 @@
       confirmBtn.disabled = true;
       cancelBtn.disabled = true;
       confirmBtn.textContent = '发送中…';
-      await executeHandoff();
       closePopover();
+      await executeHandoff();
     });
 
     actions.append(cancelBtn, confirmBtn);
@@ -1007,10 +1258,12 @@
   });
 
   syncMount();
+  warmPassiveTap();
   if (!host.isConnected) {
     retryTimer = G.setInterval(() => {
       if (disposed) return;
       if (syncMount()) {
+        warmPassiveTap();
         G.clearInterval(retryTimer);
         retryTimer = null;
       }
@@ -1022,6 +1275,8 @@
     if (!force && G[GLOBAL_KEY] && G[GLOBAL_KEY].owner !== OWNER) return;
     disposed = true;
     closePopover();
+    restoreSendTaps();
+    capturedConfigs.clear();
     if (syncRaf) { G.cancelAnimationFrame(syncRaf); syncRaf = 0; }
     if (retryTimer) { G.clearInterval(retryTimer); retryTimer = null; }
     if (toastTimer) { G.clearTimeout(toastTimer); toastTimer = null; }
@@ -1042,12 +1297,38 @@
     dispose,
     openPopoverAt,
     closePopover,
+    executeHandoff,
+    _internal: {
+      isCompleteCascadeConfig,
+      extractUserInputFromStep,
+      cloneConfigWithModelIfChanged,
+      buildPreservedPayload,
+      resolvePreservedConfig,
+      rememberCapturedConfig,
+      ensureSendTap,
+      restoreSendTaps,
+      inspectComposer,
+    },
     buildDryRun: () => {
       const cid = getActiveCascadeId();
       const svcs = cid ? findHostServices(cid) : null;
+      if (svcs?.ls) ensureSendTap(svcs.ls);
+      const comp = inspectComposer();
+      const cached = cid ? capturedConfigs.get(cid.toLowerCase()) || null : null;
+      const hasCapturedConfig = Boolean(cached && isCompleteCascadeConfig(cached.cascadeConfig));
+      const strategy = comp.available && !comp.hasDraft
+        ? 'composer-native'
+        : (hasCapturedConfig || typeof svcs?.ls?.getCascadeTrajectorySteps === 'function')
+          ? 'rpc-preserved'
+          : 'blocked-no-config';
       return {
         cascadeId: cid,
+        strategy,
+        composerAvailable: comp.available,
+        hasDraft: comp.hasDraft,
         hasLs: Boolean(svcs?.ls),
+        hasStepsRpc: typeof svcs?.ls?.getCascadeTrajectorySteps === 'function',
+        hasCapturedConfig,
         hasStore: Boolean(svcs?.store),
         hasHandoffCmd: Boolean(svcs?.handoffInfo),
         modelValue: svcs?.modelValue ?? null,
@@ -1056,7 +1337,7 @@
           const a = findAnchorTarget();
           return a ? { reason: a.reason, beforeId: a.before?.id || null, beforeTag: a.before?.tagName || null } : null;
         })(),
-        payload: cid ? buildPayload(cid, svcs, false) : null,
+        payload: cid && hasCapturedConfig ? buildPreservedPayload(cid, svcs, cached, false) : null,
       };
     },
     getStatus: () => ({

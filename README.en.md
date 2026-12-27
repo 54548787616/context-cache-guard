@@ -43,7 +43,7 @@ Core strategy: **90% structured `/handoff` relay to a clean session + 10% warm-c
 - **Zero-ASAR & Zero-Token Overhead**: Lives inside a zero-tool MCP stdio process (`tools/list: []`) that automatically starts/stops with the plugin and disposes its button cleanly on shutdown.
 - **Hot-Reload**: Editing `scripts/handoff-ui-client.js` triggers an automatic `mtime` / `size` check and SHA-256 revision bump in `handoff-ui-mcp.mjs`; the live UI swaps cleanly on the next 3 s poll tick without restarting Antigravity.
 - **Theme-Adaptive**: Inherits `--ag-prism-*` CSS variables across Open Shadow DOM (blends seamlessly with `obsidian-prism` frosted themes) and falls back gracefully to built-in light/dark styles when absent.
-- **Draft-Safe Trigger**: Confirmation invokes native `sendUserCascadeMessage` via React Fiber (preserving active model and leaving composer drafts untouched), with safe empty-composer fallback.
+- **Cache-Safe Trigger**: When the composer is empty, confirmation prefers **native Composer submission** so Antigravity builds the exact full `cascadeConfig` and `customAgentSpec` natively (zero protocol drift, zero Prompt Cache invalidation). When a draft is present (or native submit is unavailable), it clones the full `userConfig` + `userAgentSpec` from the latest `USER_INPUT` step (`getCascadeTrajectorySteps`) or a read-only passive tap on host sends before calling `sendUserCascadeMessage`, and **refuses to send a stripped `cascadeConfig`** if no complete config is available.
 
 ## Monitoring & Thresholds
 

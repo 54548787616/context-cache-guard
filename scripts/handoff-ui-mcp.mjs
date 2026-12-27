@@ -254,7 +254,7 @@ async function runSyncPass(ownedTargets, clientBundle) {
         wsUrl,
         '(() => { const api = window.__ccgHandoffUi; const h = document.getElementById("ccg-handoff-host"); return { v: api?.version || "", o: api?.owner || "", r: api?.rev || "", m: Boolean(h?.isConnected) }; })()'
       );
-      if (probe && probe.v === CLIENT_VERSION && probe.r === clientBundle.rev && probe.m) {
+      if (probe && probe.r === clientBundle.rev && probe.m) {
         ownedTargets.add(wsUrl);
         continue;
       }
